@@ -1,0 +1,27 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root { font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #152238; background: #f5f7fb; font-synthesis: none; }
+* { box-sizing: border-box; }
+body { margin: 0; min-width: 320px; min-height: 100vh; }
+button, input, select, textarea { font: inherit; }
+button { cursor: pointer; }
+.surface { border: 1px solid #e8edf5; border-radius: 16px; background: white; box-shadow: 0 5px 18px rgba(27, 45, 80, .035); }
+.field { width: 100%; border: 1px solid #dfe5ef; border-radius: 9px; background: #fff; padding: 10px 12px; color: #152238; outline: none; }
+.field:focus { border-color: #2457e6; box-shadow: 0 0 0 3px rgba(36,87,230,.1); }
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; border: 1px solid #e1e7f0; border-radius: 9px; padding: 9px 13px; font-size: 13px; font-weight: 600; transition: .15s ease; background: white; color: #34425a; }
+.btn:hover { border-color: #b9c8e3; background: #f8faff; }
+.btn-primary { color: white; border-color: #2457e6; background: #2457e6; }
+.btn-primary:hover { background: #1847c8; border-color: #1847c8; }
+.btn-danger { color: #bf3546; border-color: #f2cbd0; background: #fff8f8; }
+.nav-item { width: 100%; display: flex; align-items: center; gap: 12px; padding: 11px 12px; border-radius: 9px; color: #8c98ab; text-align: left; font-size: 13px; font-weight: 600; transition: .15s ease; }
+.nav-item:hover { color: #eaf0ff; background: rgba(255,255,255,.07); }
+.nav-item.active { color: white; background: #2857d6; box-shadow: 0 5px 16px rgba(10,38,116,.26); }
+.table-wrap { width: 100%; overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; text-align: left; }
+th { padding: 11px 14px; color: #8b97aa; font-size: 10px; text-transform: uppercase; letter-spacing: .09em; font-weight: 700; white-space: nowrap; }
+td { padding: 13px 14px; border-top: 1px solid #eef1f6; color: #334159; font-size: 13px; }
+.pill { display: inline-flex; align-items: center; border-radius: 999px; padding: 4px 9px; font-size: 11px; font-weight: 700; }
+.scrollbar::-webkit-scrollbar { width: 6px; height: 6px; }
+.scrollbar::-webkit-scrollbar-thumb { background: #d7deea; border-radius: 6px; }
