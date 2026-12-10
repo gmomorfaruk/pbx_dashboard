@@ -2,32 +2,30 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import io
 import ipaddress
 import json
 import logging
 import os
 import re
 import secrets
+import sqlite3
 import time
-import wave
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
 
 import httpx
-from fastapi import File, UploadFile, Depends, FastAPI, Header, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi import File, UploadFile, Depends, FastAPI, Header, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from .ami import AMIClient, AMIError
-from .asterisk import AsteriskConfig, ConfigError, EXTENSION_RE
+from .asterisk import AsteriskConfig, ConfigError, EXTENSION_RE, parse_custom_pjsip_endpoints
 from .cdr_csv import CDRCSVError, sync_cdr_csv
 from .config import Settings
 from .db import Database, utc_now
-from .demo import DEMO_CHANNELS, DEMO_DONGLE_STATUS, demo_backup_list, seed_demo_database
 from .security import Security, SecurityConfigurationError, hash_api_key, new_api_key, new_sip_password
 
 settings = Settings.from_env()
@@ -37,13 +35,16 @@ ami = AMIClient(settings.ami_host, settings.ami_port, settings.ami_username, set
 asterisk = AsteriskConfig(settings, database, security, ami)
 login_attempts: dict[str, list[float]] = {}
 logger = logging.getLogger(__name__)
+SAFE_RELOAD_COMMANDS = (
+    "dialplan reload",
+    "module reload res_pjsip.so",
+    "dongle reload now",
+)
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     database.initialize()
-    if settings.demo_mode:
-        seed_demo_database(database)
     recover_interrupted_sms_campaigns()
     worker = asyncio.create_task(sms_campaign_worker())
     try:
@@ -67,6 +68,8 @@ class LoginBody(BaseModel):
 class NetworkBody(BaseModel):
     mode: Literal["static", "ddns"]
     public_ip: str = ""
+    private_ip: str = ""
+    vpn_ip: str = ""
     local_subnets: list[str] = Field(default_factory=list)
     ddns_hostname: str = ""
     transport_name: str = "pbix-transport-udp"
@@ -78,7 +81,7 @@ class ExtensionBody(BaseModel):
     display_name: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9 _.-]+$")
     password: str | None = Field(default=None, min_length=16, max_length=128)
     codecs: list[Literal["ulaw", "alaw", "opus"]] = Field(default_factory=lambda: ["ulaw", "alaw"], min_length=1)
-    max_contacts: int = Field(default=1, ge=1, le=10)
+    max_contacts: int = Field(default=1, ge=1, le=1)
     qualify_frequency: int = Field(default=60, ge=0, le=3600)
     allow_outbound: bool = False
     department_id: int | None = None
@@ -94,8 +97,12 @@ class DepartmentAssignmentBody(BaseModel):
     department_id: int | None
 
 
+class GroupPriorityBody(BaseModel):
+    extensions: list[str] = Field(min_length=1, max_length=30)
+
+
 class RoutingBody(BaseModel):
-    mode: Literal["sequential", "simultaneous"] = "sequential"
+    mode: Literal["sequential"] = "sequential"
     steps: list[dict] = Field(default_factory=list, max_length=30)
     fallback: Literal["hangup", "busy", "voicemail"] = "hangup"
     business_hours: dict | None = None
@@ -147,8 +154,6 @@ def require_hook(x_hook_token: str | None = Header(default=None)) -> None:
 
 
 def require_config_writes() -> None:
-    if settings.demo_mode:
-        raise HTTPException(status_code=409, detail="Applying Asterisk configuration is disabled in demo mode")
     if not settings.config_write_enabled:
         raise HTTPException(status_code=409, detail="Asterisk config writes are disabled")
 
@@ -167,8 +172,7 @@ def endpoint_creation_enabled() -> bool:
     config_dir = settings.asterisk_dir
     pjsip_config = config_dir / "pjsip.conf"
     return (
-        not settings.demo_mode
-        and settings.endpoint_create_enabled
+        settings.endpoint_create_enabled
         and pjsip_config.is_file()
         and os.access(pjsip_config, os.R_OK)
         and os.access(config_dir, os.W_OK)
@@ -177,8 +181,6 @@ def endpoint_creation_enabled() -> bool:
 
 
 def require_endpoint_creation() -> None:
-    if settings.demo_mode:
-        raise HTTPException(status_code=409, detail="Creating Asterisk endpoints is disabled in demo mode")
     if not settings.endpoint_create_enabled:
         raise HTTPException(status_code=409, detail="SIP endpoint creation is disabled")
     pjsip_config = settings.asterisk_dir / "pjsip.conf"
@@ -201,18 +203,71 @@ def numeric_pjsip_endpoints(output: str) -> set[str]:
     }
 
 
+def configured_pjsip_endpoints() -> dict[str, str]:
+    try:
+        content = settings.pjsip_custom_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        raise HTTPException(status_code=503, detail="Could not read the configured custom PJSIP file") from exc
+    return parse_custom_pjsip_endpoints(content)
+
+
 def require_live_actions() -> None:
-    if settings.demo_mode:
-        return
     if not settings.live_actions_enabled:
         raise HTTPException(status_code=409, detail="Live PBX actions are disabled in read-only mode")
 
 
 def require_sms_sending() -> None:
-    if settings.demo_mode:
-        return
     if not settings.sms_send_enabled:
         raise HTTPException(status_code=409, detail="Outbound SMS sending is disabled; set PBIX_SMS_SEND_ENABLED=1 to enable it")
+
+
+def require_pbx_reload() -> None:
+    if not settings.reload_enabled:
+        raise HTTPException(status_code=409, detail="PBX reload is disabled; set PBIX_RELOAD_ENABLED=1 to enable it")
+
+
+def network_settings() -> dict:
+    saved = database.setting("network")
+    dashboard_saved = saved.get("_dashboard_saved", False)
+
+    def configured_value(name: str, default: str | list[str]) -> str | list[str]:
+        return saved.get(name, default) if dashboard_saved else saved.get(name) or default
+
+    return {
+        "mode": saved.get("mode", "static"),
+        "public_ip": configured_value("public_ip", settings.public_ip),
+        "private_ip": configured_value("private_ip", settings.private_ip),
+        "vpn_ip": configured_value("vpn_ip", settings.vpn_ip),
+        "local_subnets": configured_value("local_subnets", settings.local_subnets),
+        "ddns_hostname": saved.get("ddns_hostname", ""),
+        "transport_name": saved.get("transport_name", "pbix-transport-udp"),
+    }
+
+
+def active_group_id(routing: dict | None = None) -> int | None:
+    value = routing if routing is not None else database.setting("routing")
+    for step in value.get("steps", []):
+        if isinstance(step, dict) and step.get("type") == "department":
+            group_id = step.get("department_id")
+            if isinstance(group_id, int) and not isinstance(group_id, bool) and database.row(
+                "SELECT id FROM departments WHERE id=?", (group_id,)
+            ):
+                return group_id
+            return None
+    return None
+
+
+async def sync_group_priority_database(
+    routing: dict | None = None,
+    removed_group_ids: tuple[int, ...] = (),
+) -> None:
+    require_config_writes()
+    try:
+        await asterisk.sync_group_priorities(active_group_id(routing), removed_group_ids)
+    except Exception as exc:
+        raise handle_backend_error(exc) from exc
 
 
 def api_key_auth(authorization: str | None) -> None:
@@ -234,8 +289,6 @@ def handle_backend_error(exc: Exception) -> HTTPException:
 
 
 def sync_cdr_csv_if_live() -> None:
-    if settings.demo_mode:
-        return
     try:
         sync_cdr_csv(database, settings.cdr_csv_path, settings.cdr_csv_timezone)
     except CDRCSVError as exc:
@@ -246,11 +299,11 @@ def sync_cdr_csv_if_live() -> None:
 def health() -> dict:
     return {
         "status": "ok",
-        "demo_mode": settings.demo_mode,
-        "config_writes_enabled": settings.config_write_enabled and not settings.demo_mode,
+        "config_writes_enabled": settings.config_write_enabled,
         "endpoint_creation_enabled": endpoint_creation_enabled(),
-        "live_actions_enabled": settings.live_actions_enabled and not settings.demo_mode,
-        "sms_send_enabled": settings.sms_send_enabled and not settings.demo_mode,
+        "live_actions_enabled": settings.live_actions_enabled,
+        "sms_send_enabled": settings.sms_send_enabled,
+        "reload_enabled": settings.reload_enabled,
     }
 
 
@@ -285,26 +338,35 @@ def logout(response: Response) -> dict:
 def session(request: Request) -> dict:
     return {
         "authenticated": security.verify_session(request.cookies.get("pbix_session")),
-        "demo_mode": settings.demo_mode,
-        "live_actions_enabled": settings.live_actions_enabled and not settings.demo_mode,
-        "sms_send_enabled": settings.sms_send_enabled and not settings.demo_mode,
-        "config_writes_enabled": settings.config_write_enabled and not settings.demo_mode,
+        "live_actions_enabled": settings.live_actions_enabled,
+        "sms_send_enabled": settings.sms_send_enabled,
+        "config_writes_enabled": settings.config_write_enabled,
         "endpoint_creation_enabled": endpoint_creation_enabled(),
+        "reload_enabled": settings.reload_enabled,
     }
+
+
+@app.post("/api/pbx/reload")
+async def reload_pbx(_: None = Depends(require_admin)) -> dict:
+    require_pbx_reload()
+    completed: list[dict[str, str]] = []
+    for command in SAFE_RELOAD_COMMANDS:
+        try:
+            output = await ami.command(command)
+        except AMIError as exc:
+            detail = f"PBX reload stopped at '{command}' after {len(completed)} command(s): {exc}"
+            raise HTTPException(status_code=503, detail=detail) from exc
+        if re.search(r"\b(error|failed|unable|no such command)\b", output, re.IGNORECASE):
+            raise HTTPException(
+                status_code=503,
+                detail=f"PBX reload stopped at '{command}': {output[:500]}",
+            )
+        completed.append({"command": command, "output": output.strip()})
+    return {"success": True, "commands": completed}
 
 
 @app.get("/api/overview")
 async def overview(_: None = Depends(require_admin)) -> dict:
-    if settings.demo_mode:
-        return {
-            "mode": "demo",
-            "ami_connected": False,
-            "active_channels": len(DEMO_CHANNELS),
-            "channels": DEMO_CHANNELS,
-            "dongle": DEMO_DONGLE_STATUS,
-            "extensions": database.row("SELECT COUNT(*) AS count FROM extensions")["count"],
-            "messages": database.row("SELECT COUNT(*) AS count FROM messages WHERE status='open'")["count"],
-        }
     try:
         channels = await ami.command("core show channels concise")
         dongle = await ami.command("dongle show devices")
@@ -321,16 +383,11 @@ async def overview(_: None = Depends(require_admin)) -> dict:
 
 @app.get("/api/network")
 def get_network(_: None = Depends(require_admin)) -> dict:
-    return database.setting("network")
+    return network_settings()
 
 
 @app.post("/api/network/detect")
 async def detect_ip(_: None = Depends(require_admin)) -> dict:
-    if settings.demo_mode:
-        public_ip = "203.0.113.10"
-        with database.connect() as db:
-            db.execute("INSERT INTO public_ip_history(public_ip, created_at) VALUES(?, ?)", (public_ip, utc_now()))
-        return {"public_ip": public_ip, "simulated": True}
     try:
         async with httpx.AsyncClient(timeout=5) as client:
             result = await client.get("https://api.ipify.org")
@@ -354,12 +411,27 @@ async def save_network(body: NetworkBody, _: None = Depends(require_admin)) -> d
         require_config_writes()
     value = body.model_dump(exclude={"apply"})
     try:
+        value["public_ip"] = str(ipaddress.ip_address(body.public_ip.strip())) if body.public_ip.strip() else ""
+        value["private_ip"] = str(ipaddress.ip_address(body.private_ip.strip())) if body.private_ip.strip() else ""
+        value["vpn_ip"] = str(ipaddress.ip_address(body.vpn_ip.strip())) if body.vpn_ip.strip() else ""
+        local_subnets = [str(ipaddress.ip_network(item.strip(), strict=False)) for item in body.local_subnets]
+        for address in (body.private_ip, body.vpn_ip):
+            if address.strip():
+                parsed_address = ipaddress.ip_address(address.strip())
+                local_subnets.append(f"{parsed_address}/{parsed_address.max_prefixlen}")
         if body.mode == "static" and body.apply:
-            await asterisk.apply_transport(body.public_ip, body.local_subnets, body.transport_name)
+            await asterisk.apply_transport(value["public_ip"], local_subnets, body.transport_name)
         elif body.mode == "ddns" and body.apply:
-            await asterisk.apply_ddns(body.ddns_hostname, True)
-        database.save_setting("network", value)
+            await asterisk.apply_transport(
+                body.ddns_hostname,
+                local_subnets,
+                body.transport_name,
+                ddns_hostname=body.ddns_hostname,
+            )
+        database.save_setting("network", {**value, "_dashboard_saved": True})
     except Exception as exc:
+        if isinstance(exc, ValueError):
+            raise HTTPException(status_code=400, detail=f"Invalid IP address or local subnet: {exc}") from exc
         raise handle_backend_error(exc) from exc
     return {"saved": True, "applied": body.apply, **value}
 
@@ -403,23 +475,22 @@ async def list_extensions(_: None = Depends(require_admin)) -> list[dict]:
                   e.allow_outbound, e.department_id, d.name AS department, e.priority, e.available, e.managed
            FROM extensions e LEFT JOIN departments d ON d.id=e.department_id ORDER BY e.number"""
     )
-    endpoint_numbers: set[str] = set()
-    contacts = ""
-    if not settings.demo_mode:
-        try:
-            endpoints = await ami.command("pjsip show endpoints")
-            contacts = await ami.command("pjsip show contacts")
-        except AMIError as exc:
-            raise handle_backend_error(exc) from exc
-        endpoint_numbers = numeric_pjsip_endpoints(endpoints)
-
+    try:
+        endpoints = await ami.command("pjsip show endpoints")
+        contacts = await ami.command("pjsip show contacts")
+    except AMIError as exc:
+        raise handle_backend_error(exc) from exc
+    endpoint_numbers = numeric_pjsip_endpoints(endpoints)
+    configured = configured_pjsip_endpoints()
+    discovered_numbers = endpoint_numbers | set(configured)
+    rows = [row for row in rows if row["managed"] or row["number"] in discovered_numbers]
     existing_numbers = {row["number"] for row in rows}
     for row in rows:
-        row["discovered"] = row["number"] in endpoint_numbers
-    for number in endpoint_numbers - existing_numbers:
+        row["discovered"] = row["number"] in discovered_numbers
+    for number in discovered_numbers - existing_numbers:
         rows.append({
             "number": number,
-            "display_name": f"PJSIP endpoint {number}",
+            "display_name": configured.get(number, f"PJSIP endpoint {number}"),
             "codecs": '["ulaw","alaw"]',
             "max_contacts": 1,
             "qualify_frequency": 60,
@@ -433,38 +504,46 @@ async def list_extensions(_: None = Depends(require_admin)) -> list[dict]:
         })
 
     for row in rows:
-        matches = [
-            line.strip()
-            for line in contacts.splitlines()
-            if re.match(rf"^\s*Contact:\s*{re.escape(row['number'])}/", line) and "Avail" in line
-        ]
-        row["registration"] = (
-            "Avail" if row["number"] in {"101", "103", "104"} else "Unavail"
-        ) if settings.demo_mode else ("Avail" if matches else "Unavail")
-        row["contact"] = matches[0] if matches else None
-        if settings.demo_mode and row["registration"] == "Avail":
-            row["contact"] = f"sip:{row['number']}@192.0.2.10:5060"
+        contact = next(
+            (
+                line.strip()
+                for line in contacts.splitlines()
+                if re.match(rf"^\s*Contact:\s*{re.escape(row['number'])}/", line)
+            ),
+            None,
+        )
+        row["registration"] = "Avail" if contact and re.search(r"\bAvail\b", contact) else "Unavail"
+        rtt_match = re.search(
+            r"(?:\bRTT:\s*|\bAvail\s+)([0-9]+(?:\.[0-9]+)?\s*(?:ms|msec|s)?)",
+            contact or "",
+            re.IGNORECASE,
+        )
+        row["rtt"] = rtt_match.group(1) if rtt_match else None
+        row["contact"] = contact
+        if not row["managed"] and row["number"] in configured:
+            row["display_name"] = configured[row["number"]]
     return sorted(rows, key=lambda row: row["number"])
 
 
 @app.post("/api/extensions")
 async def create_extension(body: ExtensionBody, _: None = Depends(require_admin)) -> dict:
-    if settings.demo_mode:
-        with database.connect() as db:
-            db.execute(
-                """INSERT INTO extensions(number, display_name, codecs, max_contacts, qualify_frequency,
-                   allow_outbound, department_id, priority, available, managed, created_at)
-                   VALUES(?,?,?,?,?,?,?,?,?,0,?)""",
-                (body.number, body.display_name, json.dumps(body.codecs), body.max_contacts,
-                 body.qualify_frequency, int(body.allow_outbound), body.department_id, body.priority,
-                 int(body.available), utc_now()),
-            )
-        return {"extension": body.number, "simulated": True, "message": "Demo database entry created; no SIP account or PBX config was changed."}
     require_endpoint_creation()
     if "\r" in body.display_name or "\n" in body.display_name:
         raise HTTPException(status_code=400, detail="Display name must be a single line")
     password = body.password or new_sip_password()
+    inserted = False
     try:
+        if database.row("SELECT number FROM extensions WHERE number=?", (body.number,)):
+            raise HTTPException(status_code=409, detail="Extension is already recorded")
+        if body.department_id is not None and not database.row(
+            "SELECT id FROM departments WHERE id=?", (body.department_id,)
+        ):
+            raise HTTPException(status_code=404, detail="Department not found")
+        if body.number in configured_pjsip_endpoints():
+            raise HTTPException(status_code=409, detail="Extension already exists in the configured PJSIP file")
+        endpoints = await ami.command("pjsip show endpoints")
+        if body.number in numeric_pjsip_endpoints(endpoints):
+            raise HTTPException(status_code=409, detail="Extension already exists on Asterisk")
         encrypted = security.encrypt_secret(password)
         with database.connect() as db:
             db.execute(
@@ -475,83 +554,147 @@ async def create_extension(body: ExtensionBody, _: None = Depends(require_admin)
                  body.qualify_frequency, int(body.allow_outbound), body.department_id, body.priority,
                  int(body.available), utc_now()),
             )
+        inserted = True
         config_path = await asterisk.sync_endpoints(endpoint_create=True)
+        if body.department_id is not None:
+            await sync_group_priority_database()
     except Exception as exc:
+        if inserted:
+            with database.connect() as db:
+                db.execute("DELETE FROM extensions WHERE number=? AND managed=1", (body.number,))
+            try:
+                await asterisk.sync_endpoints(endpoint_create=True)
+                if body.department_id is not None:
+                    await sync_group_priority_database()
+            except Exception:
+                logger.exception("Could not reconcile Asterisk after extension creation failed")
         raise handle_backend_error(exc) from exc
     return {"extension": body.number, "password": password, "config": config_path}
 
 
 @app.put("/api/extensions/{number}")
 async def update_extension(number: str, body: ExtensionBody, _: None = Depends(require_admin)) -> dict:
-    if settings.demo_mode:
-        if not EXTENSION_RE.fullmatch(number) or body.number != number:
-            raise HTTPException(status_code=400, detail="Path and body extension numbers must match")
-        with database.connect() as db:
-            cursor = db.execute(
-                """UPDATE extensions SET display_name=?, codecs=?, max_contacts=?, qualify_frequency=?,
-                   allow_outbound=?, department_id=?, priority=?, available=? WHERE number=?""",
-                (body.display_name, json.dumps(body.codecs), body.max_contacts, body.qualify_frequency,
-                 int(body.allow_outbound), body.department_id, body.priority, int(body.available), number),
-            )
-            if not cursor.rowcount:
-                raise HTTPException(status_code=404, detail="Demo extension not found")
-        return {"updated": number, "simulated": True, "message": "Demo database updated; no PBX config was changed."}
     require_config_writes()
     if not EXTENSION_RE.fullmatch(number) or body.number != number:
         raise HTTPException(status_code=400, detail="Path and body extension numbers must match")
     if "\r" in body.display_name or "\n" in body.display_name:
         raise HTTPException(status_code=400, detail="Display name must be a single line")
+    config_applied = False
     try:
-        existing = database.row("SELECT secret_enc, managed FROM extensions WHERE number=?", (number,))
+        existing = database.row("SELECT * FROM extensions WHERE number=?", (number,))
         if not existing:
             raise HTTPException(status_code=404, detail="Extension not found")
         if not existing["managed"]:
             raise HTTPException(status_code=409, detail="Imported extension is protected; reconcile it before editing")
+        if body.department_id is not None and not database.row(
+            "SELECT id FROM departments WHERE id=?", (body.department_id,)
+        ):
+            raise HTTPException(status_code=404, detail="Department not found")
         encrypted = security.encrypt_secret(body.password) if body.password else existing["secret_enc"]
         if not encrypted and body.password is None:
             raise HTTPException(status_code=409, detail="Set a SIP password before managing this imported extension")
         with database.connect() as db:
             db.execute(
-                """UPDATE extensions SET display_name=?, secret_enc=?, codecs=?, max_contacts=?,
+                """UPDATE extensions SET display_name=?, secret_enc=?, codecs=?, max_contacts=1,
                    qualify_frequency=?, allow_outbound=?, department_id=?, priority=?, available=?, managed=1
                    WHERE number=?""",
-                (body.display_name, encrypted, json.dumps(body.codecs), body.max_contacts, body.qualify_frequency,
+                (body.display_name, encrypted, json.dumps(body.codecs), body.qualify_frequency,
                  int(body.allow_outbound), body.department_id, body.priority, int(body.available), number),
             )
         config_path = await asterisk.sync_endpoints()
+        config_applied = True
+        await sync_group_priority_database()
     except Exception as exc:
+        if "existing" in locals() and existing:
+            with database.connect() as db:
+                db.execute(
+                    """UPDATE extensions SET display_name=?, secret_enc=?, codecs=?, max_contacts=?,
+                       qualify_frequency=?, allow_outbound=?, department_id=?, priority=?, available=?, managed=?
+                       WHERE number=?""",
+                    (
+                        existing["display_name"], existing["secret_enc"], existing["codecs"],
+                        existing["max_contacts"], existing["qualify_frequency"], existing["allow_outbound"],
+                        existing["department_id"], existing["priority"], existing["available"],
+                        existing["managed"], number,
+                    ),
+                )
+            if config_applied:
+                try:
+                    await asterisk.sync_endpoints()
+                    await sync_group_priority_database()
+                except Exception:
+                    logger.exception("Could not reconcile Asterisk after extension update failed")
         raise handle_backend_error(exc) from exc
     return {"updated": number, "config": config_path}
 
 
 @app.delete("/api/extensions/{number}")
 async def delete_extension(number: str, _: None = Depends(require_admin)) -> dict:
-    if settings.demo_mode:
-        if not EXTENSION_RE.fullmatch(number):
-            raise HTTPException(status_code=400, detail="Invalid extension number")
-        with database.connect() as db:
-            cursor = db.execute("DELETE FROM extensions WHERE number=?", (number,))
-            if not cursor.rowcount:
-                raise HTTPException(status_code=404, detail="Demo extension not found")
-        return {"deleted": number, "simulated": True, "message": "Demo database entry deleted; no PBX config was changed."}
     if not EXTENSION_RE.fullmatch(number):
         raise HTTPException(status_code=400, detail="Invalid extension number")
     with database.connect() as db:
-        row = db.execute("SELECT managed FROM extensions WHERE number=?", (number,)).fetchone()
+        row = db.execute("SELECT * FROM extensions WHERE number=?", (number,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Extension not found")
         if not row["managed"]:
+            extension = dict(row)
+            if row["department_id"] is not None:
+                require_config_writes()
             db.execute("DELETE FROM extensions WHERE number=?", (number,))
-            return {
-                "deleted": number,
-                "local_only": True,
-                "message": f"Imported extension {number} removed from the dashboard only; Asterisk configuration was not changed.",
-            }
-        require_config_writes()
-        db.execute("DELETE FROM extensions WHERE number=?", (number,))
+        else:
+            require_config_writes()
+            extension = dict(row)
+            db.execute("DELETE FROM extensions WHERE number=?", (number,))
+    if not extension["managed"]:
+        if extension["department_id"] is not None:
+            try:
+                await sync_group_priority_database()
+            except Exception as exc:
+                with database.connect() as db:
+                    db.execute(
+                        """INSERT OR IGNORE INTO extensions
+                           (number, display_name, secret_enc, codecs, max_contacts, qualify_frequency,
+                            allow_outbound, department_id, priority, available, managed, created_at)
+                           VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        tuple(extension[key] for key in (
+                            "number", "display_name", "secret_enc", "codecs", "max_contacts",
+                            "qualify_frequency", "allow_outbound", "department_id", "priority",
+                            "available", "managed", "created_at",
+                        )),
+                    )
+                try:
+                    await sync_group_priority_database()
+                except Exception:
+                    logger.exception("Could not reconcile AstDB after imported extension deletion failed")
+                raise handle_backend_error(exc) from exc
+        return {
+            "deleted": number,
+            "local_only": True,
+            "message": f"Imported extension {number} removed from the dashboard only; Asterisk configuration was not changed.",
+        }
+    config_applied = False
     try:
         path = await asterisk.sync_endpoints()
+        config_applied = True
+        await sync_group_priority_database()
     except Exception as exc:
+        with database.connect() as db:
+            db.execute(
+                """INSERT OR IGNORE INTO extensions
+                   (number, display_name, secret_enc, codecs, max_contacts, qualify_frequency, allow_outbound,
+                    department_id, priority, available, managed, created_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                tuple(extension[key] for key in (
+                    "number", "display_name", "secret_enc", "codecs", "max_contacts", "qualify_frequency",
+                    "allow_outbound", "department_id", "priority", "available", "managed", "created_at",
+                )),
+            )
+        if config_applied:
+            try:
+                await asterisk.sync_endpoints()
+                await sync_group_priority_database()
+            except Exception:
+                logger.exception("Could not reconcile Asterisk after extension deletion failed")
         raise handle_backend_error(exc) from exc
     return {"deleted": number, "config": path}
 
@@ -560,8 +703,6 @@ async def delete_extension(number: str, _: None = Depends(require_admin)) -> dic
 async def unregister_extension(number: str, _: None = Depends(require_admin)) -> dict:
     if not EXTENSION_RE.fullmatch(number):
         raise HTTPException(status_code=400, detail="Invalid extension number")
-    if settings.demo_mode:
-        return {"result": f"DEMO ONLY: unregister for {number} was simulated; no Asterisk command was sent.", "simulated": True}
     require_live_actions()
     try:
         return {"result": await ami.command(f"pjsip send unregister {number}")}
@@ -575,31 +716,110 @@ def departments(_: None = Depends(require_admin)) -> list[dict]:
 
 
 @app.post("/api/departments")
-def create_department(body: DepartmentBody, _: None = Depends(require_admin)) -> dict:
+async def create_department(body: DepartmentBody, _: None = Depends(require_admin)) -> dict:
+    require_config_writes()
+    department_id = None
     try:
         with database.connect() as db:
             cursor = db.execute("INSERT INTO departments(name, created_at) VALUES(?,?)", (body.name, utc_now()))
-            return {"id": cursor.lastrowid, "name": body.name}
-    except Exception as exc:
+            department_id = cursor.lastrowid
+        await sync_group_priority_database()
+    except sqlite3.IntegrityError as exc:
+        if department_id is not None:
+            with database.connect() as db:
+                db.execute("DELETE FROM departments WHERE id=?", (department_id,))
         raise HTTPException(status_code=409, detail="Department name already exists") from exc
+    except Exception as exc:
+        if department_id is not None:
+            with database.connect() as db:
+                db.execute("DELETE FROM departments WHERE id=?", (department_id,))
+        raise handle_backend_error(exc) from exc
+    return {"id": department_id, "name": body.name}
 
 
 @app.put("/api/departments/{department_id}")
-def update_department(department_id: int, body: DepartmentBody, _: None = Depends(require_admin)) -> dict:
-    with database.connect() as db:
-        cursor = db.execute("UPDATE departments SET name=? WHERE id=?", (body.name, department_id))
-        if not cursor.rowcount:
-            raise HTTPException(status_code=404, detail="Department not found")
+async def update_department(department_id: int, body: DepartmentBody, _: None = Depends(require_admin)) -> dict:
+    require_config_writes()
+    existing = database.row("SELECT name FROM departments WHERE id=?", (department_id,))
+    if not existing:
+        raise HTTPException(status_code=404, detail="Department not found")
+    try:
+        with database.connect() as db:
+            cursor = db.execute("UPDATE departments SET name=? WHERE id=?", (body.name, department_id))
+            if not cursor.rowcount:
+                raise HTTPException(status_code=404, detail="Department not found")
+        await sync_group_priority_database()
+    except sqlite3.IntegrityError as exc:
+        with database.connect() as db:
+            db.execute("UPDATE departments SET name=? WHERE id=?", (existing["name"], department_id))
+        raise HTTPException(status_code=409, detail="Department name already exists") from exc
+    except Exception as exc:
+        with database.connect() as db:
+            db.execute("UPDATE departments SET name=? WHERE id=?", (existing["name"], department_id))
+        raise handle_backend_error(exc) from exc
     return {"id": department_id, "name": body.name}
 
 
 @app.delete("/api/departments/{department_id}")
-def delete_department(department_id: int, _: None = Depends(require_admin)) -> dict:
+async def delete_department(department_id: int, _: None = Depends(require_admin)) -> dict:
+    require_config_writes()
+    existing = database.row("SELECT * FROM departments WHERE id=?", (department_id,))
+    if not existing:
+        raise HTTPException(status_code=404, detail="Department not found")
+    members = database.rows("SELECT number FROM extensions WHERE department_id=?", (department_id,))
     with database.connect() as db:
         cursor = db.execute("DELETE FROM departments WHERE id=?", (department_id,))
         if not cursor.rowcount:
             raise HTTPException(status_code=404, detail="Department not found")
+    try:
+        await sync_group_priority_database(removed_group_ids=(department_id,))
+    except Exception as exc:
+        with database.connect() as db:
+            db.execute(
+                "INSERT INTO departments(id, name, created_at) VALUES(?,?,?)",
+                (existing["id"], existing["name"], existing["created_at"]),
+            )
+            for member in members:
+                db.execute("UPDATE extensions SET department_id=? WHERE number=?", (department_id, member["number"]))
+        try:
+            await sync_group_priority_database()
+        except Exception:
+            logger.exception("Could not reconcile AstDB after group deletion failed")
+        raise handle_backend_error(exc) from exc
     return {"deleted": department_id}
+
+
+@app.put("/api/departments/{department_id}/priorities")
+async def update_group_priorities(
+    department_id: int,
+    body: GroupPriorityBody,
+    _: None = Depends(require_admin),
+) -> dict:
+    require_config_writes()
+    if not database.row("SELECT id FROM departments WHERE id=?", (department_id,)):
+        raise HTTPException(status_code=404, detail="Group not found")
+    current = database.rows(
+        "SELECT number, priority FROM extensions WHERE department_id=? ORDER BY priority, number",
+        (department_id,),
+    )
+    numbers = body.extensions
+    if len(set(numbers)) != len(numbers) or set(numbers) != {row["number"] for row in current}:
+        raise HTTPException(status_code=400, detail="Priority order must include each group member exactly once")
+    with database.connect() as db:
+        for priority, number in enumerate(numbers, start=1):
+            db.execute("UPDATE extensions SET priority=? WHERE number=?", (priority, number))
+    try:
+        await sync_group_priority_database()
+    except Exception as exc:
+        with database.connect() as db:
+            for row in current:
+                db.execute("UPDATE extensions SET priority=? WHERE number=?", (row["priority"], row["number"]))
+        try:
+            await sync_group_priority_database()
+        except Exception:
+            logger.exception("Could not reconcile AstDB after group priority update failed")
+        raise handle_backend_error(exc) from exc
+    return {"group_id": department_id, "priority_order": numbers}
 
 
 @app.put("/api/extensions/{number}/department")
@@ -608,6 +828,7 @@ async def assign_extension_department(
     body: DepartmentAssignmentBody,
     _: None = Depends(require_admin),
 ) -> dict:
+    require_config_writes()
     if not EXTENSION_RE.fullmatch(number):
         raise HTTPException(status_code=400, detail="Invalid extension number")
     if body.department_id is not None and not database.row(
@@ -615,9 +836,9 @@ async def assign_extension_department(
     ):
         raise HTTPException(status_code=404, detail="Department not found")
 
-    existing = database.row("SELECT number FROM extensions WHERE number=?", (number,))
+    existing = database.row("SELECT number, department_id, priority FROM extensions WHERE number=?", (number,))
     if not existing:
-        if body.department_id is None or settings.demo_mode:
+        if body.department_id is None:
             raise HTTPException(status_code=404, detail="Extension not found")
         try:
             endpoints = await ami.command("pjsip show endpoints")
@@ -633,17 +854,40 @@ async def assign_extension_department(
             ).fetchone()
             if not department:
                 raise HTTPException(status_code=404, detail="Department not found")
+        next_priority = 1
+        if body.department_id is not None:
+            maximum = db.execute(
+                "SELECT COALESCE(MAX(priority), 0) AS priority FROM extensions WHERE department_id=?",
+                (body.department_id,),
+            ).fetchone()["priority"]
+            next_priority = int(maximum) + 1
         db.execute(
-            """INSERT INTO extensions(number, display_name, department_id, created_at)
-               VALUES(?,?,?,?)
-               ON CONFLICT(number) DO UPDATE SET department_id=excluded.department_id""",
-            (number, f"PJSIP endpoint {number}", body.department_id, utc_now()),
+            """INSERT INTO extensions(number, display_name, department_id, priority, created_at)
+               VALUES(?,?,?,?,?)
+               ON CONFLICT(number) DO UPDATE SET department_id=excluded.department_id,
+                   priority=excluded.priority""",
+            (number, f"PJSIP endpoint {number}", body.department_id, next_priority, utc_now()),
         )
+    try:
+        await sync_group_priority_database()
+    except Exception as exc:
+        with database.connect() as db:
+            if existing:
+                db.execute(
+                    "UPDATE extensions SET department_id=?, priority=? WHERE number=?",
+                    (existing["department_id"], existing["priority"], number),
+                )
+            else:
+                db.execute("DELETE FROM extensions WHERE number=?", (number,))
+        try:
+            await sync_group_priority_database()
+        except Exception:
+            logger.exception("Could not reconcile AstDB after group assignment failed")
+        raise handle_backend_error(exc) from exc
     return {
         "extension": number,
         "department_id": body.department_id,
-        "local_only": True,
-        "simulated": settings.demo_mode,
+        "local_only": False,
     }
 
 
@@ -656,23 +900,44 @@ def get_routing(_: None = Depends(require_admin)) -> dict:
 async def put_routing(body: RoutingBody, _: None = Depends(require_admin)) -> dict:
     if body.apply:
         require_config_writes()
+    previous_routing = database.setting("routing")
+    previous_business_hours = database.setting("business_hours")
+    previous_routing["business_hours"] = previous_business_hours
     value = body.model_dump(exclude={"apply", "business_hours"})
-    if body.business_hours is not None:
-        value["business_hours"] = body.business_hours
-        database.save_setting("business_hours", body.business_hours)
+    business_hours = body.business_hours or database.setting("business_hours")
+    value["business_hours"] = business_hours
+    astdb_applied = False
+    routes_applied = False
     try:
         if body.apply:
+            await sync_group_priority_database(value)
+            astdb_applied = True
             await asterisk.sync_routes(value)
+            routes_applied = True
+        if body.business_hours is not None:
+            database.save_setting("business_hours", body.business_hours)
+        value.pop("business_hours", None)
         database.save_setting("routing", value)
     except Exception as exc:
+        if body.apply:
+            if routes_applied:
+                try:
+                    await asterisk.sync_routes(previous_routing)
+                except Exception:
+                    logger.exception("Could not restore the previous dialplan after routing update failed")
+            if astdb_applied:
+                try:
+                    await sync_group_priority_database(previous_routing)
+                except Exception:
+                    logger.exception("Could not restore AstDB after routing update failed")
+        if body.business_hours is not None:
+            database.save_setting("business_hours", previous_business_hours)
         raise handle_backend_error(exc) from exc
     return {"saved": True, "applied": body.apply, **value}
 
 
 @app.get("/api/dongle")
 async def dongle_status(_: None = Depends(require_admin)) -> dict:
-    if settings.demo_mode:
-        return {"status": DEMO_DONGLE_STATUS, "simulated": True}
     try:
         return {"status": await ami.command("dongle show devices")}
     except Exception as exc:
@@ -683,6 +948,52 @@ class DongleAction(BaseModel):
     action: Literal["reset", "ussd", "rxgain", "txgain"]
     value: str = ""
     confirmed: bool = False
+
+
+class DongleCallBody(BaseModel):
+    extension: str = Field(pattern=r"^[0-9]{2,8}$")
+    number: str = Field(pattern=r"^\+?[0-9]{7,16}$")
+    confirmed: bool = False
+
+
+@app.post("/api/dongle/call")
+async def start_dongle_call(body: DongleCallBody, _: None = Depends(require_admin)) -> dict:
+    if not body.confirmed:
+        raise HTTPException(status_code=400, detail="Confirm the SIM call")
+    require_live_actions()
+    try:
+        endpoints = await ami.command("pjsip show endpoints")
+    except Exception as exc:
+        raise handle_backend_error(exc) from exc
+    if body.extension not in numeric_pjsip_endpoints(endpoints):
+        raise HTTPException(status_code=404, detail="The selected PJSIP extension was not found on this Asterisk server")
+    try:
+        contacts = await ami.command("pjsip show contacts")
+    except Exception as exc:
+        raise handle_backend_error(exc) from exc
+    if not any(
+        re.match(rf"^\s*Contact:\s*{re.escape(body.extension)}/", line)
+        and re.search(r"\bAvail\b", line)
+        for line in contacts.splitlines()
+    ):
+        raise HTTPException(status_code=409, detail="The selected PJSIP extension is not registered and available")
+    try:
+        result = await ami.action(
+            "Originate",
+            Channel=f"PJSIP/{body.extension}",
+            Application="Dial",
+            Data=f"Dongle/dongle0/{body.number.lstrip('+')},60",
+            Async="true",
+            Timeout="30000",
+        )
+        return {
+            "queued": True,
+            "extension": body.extension,
+            "number": body.number,
+            "message": result.get("Message", "Call request queued by Asterisk"),
+        }
+    except Exception as exc:
+        raise handle_backend_error(exc) from exc
 
 
 @app.post("/api/dongle/action")
@@ -706,8 +1017,6 @@ async def dongle_action(body: DongleAction, _: None = Depends(require_admin)) ->
             command = f"dongle set {body.action} dongle0 {gain:g}"
         else:
             raise HTTPException(status_code=400, detail="Unsupported dongle action")
-        if settings.demo_mode:
-            return {"result": f"DEMO ONLY: {body.action} was simulated; no command was sent to Asterisk.", "simulated": True}
         require_live_actions()
         return {"result": await ami.command(command)}
     except (AMIError, ConfigError) as exc:
@@ -729,8 +1038,6 @@ def insert_message(direction: str, number: str, message: str, source: str, threa
 async def send_sms(number: str, message: str) -> str:
     if any(char in message for char in '\r\n"\\'):
         raise HTTPException(status_code=400, detail="Message must not contain newlines, quotes, or backslashes")
-    if settings.demo_mode:
-        return "DEMO ONLY: SMS was simulated; it was not sent to the PBX or carrier."
     require_sms_sending()
     result = await ami.command(f'dongle sms dongle0 {number.lstrip("+")} "{message}"')
     normalized_result = result.casefold()
@@ -873,7 +1180,7 @@ async def process_next_sms_campaign_recipient() -> bool:
 
 async def sms_campaign_worker() -> None:
     while True:
-        if not settings.demo_mode and settings.sms_send_enabled:
+        if settings.sms_send_enabled:
             try:
                 if await process_next_sms_campaign_recipient():
                     continue
@@ -887,8 +1194,6 @@ def sms_campaign_message(campaign: dict, counts: dict[str, int]) -> str:
     failed = counts.get("failed", 0)
     pending = counts.get("pending", 0) + counts.get("sending", 0)
     cancelled = counts.get("cancelled", 0)
-    if campaign["simulated"]:
-        return f"Demo only: {submitted} recipient(s) simulated; no SMS was sent."
     if campaign["status"] == "queued":
         return f"Campaign queued: {campaign['total']} SMS recipient(s) are waiting."
     if campaign["status"] == "sending":
@@ -927,7 +1232,6 @@ def sms_campaign_detail(campaign_id: int) -> dict:
         "failed": counts.get("failed", 0),
         "pending": counts.get("pending", 0) + counts.get("sending", 0),
         "cancelled": counts.get("cancelled", 0),
-        "simulated": bool(campaign["simulated"]),
         "created_at": campaign["created_at"],
         "message": sms_campaign_message(campaign, counts),
         "results": results,
@@ -949,7 +1253,7 @@ async def incoming_sms(request: Request, _: None = Depends(require_hook)) -> dic
         if not message or len(message) > 1600:
             raise HTTPException(status_code=400, detail="SMS is empty or too long")
         result = insert_message("inbound", sender, message, "dongle0")
-        webhook = "" if settings.demo_mode or not settings.live_actions_enabled else (settings.webhook_url or database.setting("webhook").get("url", ""))
+        webhook = (settings.webhook_url or database.setting("webhook").get("url", "")) if settings.live_actions_enabled else ""
         if webhook:
             try:
                 async with httpx.AsyncClient(timeout=5) as client:
@@ -969,7 +1273,13 @@ async def incoming_sms(request: Request, _: None = Depends(require_hook)) -> dic
 
 
 @app.get("/api/messages")
-def list_messages(status: str | None = None, department_id: int | None = None, _: None = Depends(require_admin)) -> list[dict]:
+def list_messages(
+    status: str | None = None,
+    department_id: int | None = None,
+    limit: int = Query(default=500, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    _: None = Depends(require_admin),
+) -> list[dict]:
     clauses, params = [], []
     if status:
         clauses.append("m.status=?")
@@ -981,8 +1291,8 @@ def list_messages(status: str | None = None, department_id: int | None = None, _
     return database.rows(
         """SELECT m.id, m.thread_id, m.direction, m.phone_number, m.message, m.source,
                   m.department_id, d.name AS department, m.assigned_to, m.status, m.created_at
-           FROM messages m LEFT JOIN departments d ON d.id=m.department_id""" + where + " ORDER BY m.id DESC LIMIT 500",
-        tuple(params),
+           FROM messages m LEFT JOIN departments d ON d.id=m.department_id""" + where + " ORDER BY m.id DESC LIMIT ? OFFSET ?",
+        (*params, limit, offset),
     )
 
 @app.post("/api/broadcasts/preview")
@@ -1041,22 +1351,11 @@ async def send_broadcast_sms(body: BroadcastSMSBody, _: None = Depends(require_a
         raise HTTPException(status_code=400, detail="Enter an SMS message without newlines, quotes, or backslashes")
 
     created_at = utc_now()
-    initial_status = "completed" if settings.demo_mode else "queued"
-    recipient_status = "submitted" if settings.demo_mode else "pending"
-    response = "DEMO ONLY: SMS was simulated; it was not sent to the PBX or carrier." if settings.demo_mode else None
     with database.connect() as db:
         cursor = db.execute(
-            """INSERT INTO sms_campaigns(message, status, total, simulated, created_at, started_at, finished_at)
-               VALUES(?,?,?,?,?,?,?)""",
-            (
-                body.sms_message,
-                initial_status,
-                len(numbers),
-                int(settings.demo_mode),
-                created_at,
-                created_at if settings.demo_mode else None,
-                created_at if settings.demo_mode else None,
-            ),
+            """INSERT INTO sms_campaigns(message, status, total, created_at)
+               VALUES(?,?,?,?)""",
+            (body.sms_message, "queued", len(numbers), created_at),
         )
         campaign_id = cursor.lastrowid
         for number in numbers:
@@ -1067,18 +1366,12 @@ async def send_broadcast_sms(body: BroadcastSMSBody, _: None = Depends(require_a
                 (
                     campaign_id,
                     number,
-                    recipient_status,
-                    response,
+                    "pending",
+                    None,
                     created_at,
-                    created_at if settings.demo_mode else None,
+                    None,
                 ),
             )
-            if settings.demo_mode:
-                db.execute(
-                    """INSERT INTO messages(thread_id, direction, phone_number, message, source, created_at)
-                       VALUES(?, 'outbound', ?, ?, 'dashboard', ?)""",
-                    (number, number, body.sms_message, created_at),
-                )
     return sms_campaign_detail(campaign_id)
 
 
@@ -1103,7 +1396,6 @@ def list_sms_campaigns(_: None = Depends(require_admin)) -> list[dict]:
             "failed": campaign["failed"],
             "pending": campaign["pending"],
             "cancelled": campaign["cancelled"],
-            "simulated": bool(campaign["simulated"]),
             "created_at": campaign["created_at"],
             "message": sms_campaign_message(campaign, campaign),
             "results": [],
@@ -1140,7 +1432,7 @@ async def reply_message(thread_id: str, body: SMSBody, _: None = Depends(require
     except Exception as exc:
         raise handle_backend_error(exc) from exc
     result = insert_message("outbound", body.to, body.message, "dashboard", thread_id)
-    return {"sent": not settings.demo_mode, "simulated": settings.demo_mode, **result}
+    return {"sent": True, **result}
 
 
 @app.post("/api/messages/send")
@@ -1152,8 +1444,7 @@ async def send_dashboard_sms(body: SMSBody, _: None = Depends(require_admin)) ->
         raise handle_backend_error(exc) from exc
     result = insert_message("outbound", body.to, body.message, "dashboard")
     return {
-        "sent": not settings.demo_mode,
-        "simulated": settings.demo_mode,
+        "sent": True,
         "result": command_result,
         **result,
     }
@@ -1184,7 +1475,7 @@ async def api_send_sms(body: SMSBody, authorization: str | None = Header(default
     try:
         await send_sms(body.to, body.message)
         result = insert_message("outbound", body.to, body.message, body.source)
-        return {"sent": not settings.demo_mode, "simulated": settings.demo_mode, "id": result["id"], "thread_id": result["thread_id"]}
+        return {"sent": True, "id": result["id"], "thread_id": result["thread_id"]}
     except Exception as exc:
         raise handle_backend_error(exc) from exc
 
@@ -1224,7 +1515,6 @@ def get_cdr(q: str = "", limit: int = 100, _: None = Depends(require_admin)) -> 
 
 
 RECORDING_EXTENSIONS = {".wav", ".mp3", ".ogg"}
-DEMO_RECORDING_PATH = "call-20261205-101530-880171234567-101-1764913530.1.wav"
 RECORDING_FILENAME_RE = re.compile(
     r"^call-(?P<date>\d{8})-(?P<time>\d{6})-(?P<caller>[^-]+)-(?P<callee>[^-]+)-(?P<uniqueid>.+)\.(?:wav|mp3|ogg)$",
     re.IGNORECASE,
@@ -1233,16 +1523,6 @@ RECORDING_FILENAME_RE = re.compile(
 
 def _recordings_root() -> Path:
     return Path(os.environ.get("PBIX_RECORDINGS_DIR") or "/var/spool/asterisk/monitor").resolve()
-
-
-def _demo_recording_audio() -> bytes:
-    audio = io.BytesIO()
-    with wave.open(audio, "wb") as sample:
-        sample.setnchannels(1)
-        sample.setsampwidth(2)
-        sample.setframerate(8_000)
-        sample.writeframes(bytes(16_000))
-    return audio.getvalue()
 
 
 def _recording_metadata(filename: str) -> dict:
@@ -1264,19 +1544,6 @@ def _recording_metadata(filename: str) -> dict:
 
 @app.get("/api/recordings")
 def list_recordings(_: None = Depends(require_admin)) -> list[dict]:
-    if settings.demo_mode:
-        return [
-            {
-                "id": DEMO_RECORDING_PATH,
-                "path": DEMO_RECORDING_PATH,
-                "filename": DEMO_RECORDING_PATH,
-                "size_bytes": 16_044,
-                "modified_at": "2026-12-05T10:15:30+00:00",
-                **_recording_metadata(DEMO_RECORDING_PATH),
-                "simulated": True,
-            },
-        ]
-
     root_dir = _recordings_root()
     if not root_dir.is_dir():
         raise HTTPException(status_code=503, detail="Asterisk recordings directory is unavailable")
@@ -1333,15 +1600,6 @@ def stream_recording(file: str, _: None = Depends(require_admin)) -> FileRespons
         raise HTTPException(status_code=400, detail="Invalid recording path")
     if relative_path.suffix.lower() not in RECORDING_EXTENSIONS:
         raise HTTPException(status_code=400, detail="Unsupported recording format")
-
-    if settings.demo_mode:
-        if file != DEMO_RECORDING_PATH:
-            raise HTTPException(status_code=404, detail="Recording not found")
-        return Response(
-            content=_demo_recording_audio(),
-            media_type="audio/wav",
-            headers={"Content-Disposition": f'inline; filename="{DEMO_RECORDING_PATH}"'},
-        )
 
     root_dir = _recordings_root()
     try:
@@ -1441,8 +1699,6 @@ def cdr_analytics(days: int = 30, _: None = Depends(require_admin)) -> dict:
 
 @app.get("/api/calls")
 async def get_calls(_: None = Depends(require_admin)) -> dict:
-    if settings.demo_mode:
-        return {"channels": "\n".join(DEMO_CHANNELS), "simulated": True}
     try:
         return {"channels": await ami.command("core show channels concise")}
     except Exception as exc:
@@ -1457,8 +1713,6 @@ class CallAction(BaseModel):
 async def hangup_call(body: CallAction, _: None = Depends(require_admin)) -> dict:
     if not re.fullmatch(r"[A-Za-z0-9_./@-]{1,200}", body.channel):
         raise HTTPException(status_code=400, detail="Invalid channel name")
-    if settings.demo_mode:
-        return {"simulated": True, "message": "Demo hangup simulated; no Asterisk action was sent."}
     require_live_actions()
     try:
         return await ami.action("Hangup", Channel=body.channel)
@@ -1470,8 +1724,6 @@ async def hangup_call(body: CallAction, _: None = Depends(require_admin)) -> dic
 async def record_call(body: CallAction, _: None = Depends(require_admin)) -> dict:
     if not re.fullmatch(r"[A-Za-z0-9_./@-]{1,200}", body.channel):
         raise HTTPException(status_code=400, detail="Invalid channel name")
-    if settings.demo_mode:
-        return {"simulated": True, "message": "Demo recording simulated; no recording was made."}
     require_live_actions()
     try:
         return await ami.action("MixMonitor", Channel=body.channel, File=f"/var/spool/asterisk/monitor/{int(time.time())}.wav")
@@ -1481,8 +1733,6 @@ async def record_call(body: CallAction, _: None = Depends(require_admin)) -> dic
 
 @app.get("/api/backups")
 def list_backups(_: None = Depends(require_admin)) -> list[dict]:
-    if settings.demo_mode:
-        return demo_backup_list()
     if not settings.backup_dir.exists():
         return []
     files = []
@@ -1494,10 +1744,6 @@ def list_backups(_: None = Depends(require_admin)) -> list[dict]:
 
 @app.post("/api/backups/{filename}/restore")
 async def restore_backup(filename: str, _: None = Depends(require_admin)) -> dict:
-    if settings.demo_mode:
-        if not any(item["name"] == filename for item in demo_backup_list()):
-            raise HTTPException(status_code=404, detail="Demo backup not found")
-        return {"restored": filename, "simulated": True, "message": "Demo restore simulated; no file was changed."}
     require_config_writes()
     try:
         await asterisk.restore(filename)
@@ -1519,11 +1765,6 @@ def _audio_prompts_dir() -> Path:
 
 @app.get("/api/audio/prompts")
 def list_audio_prompts(_: None = Depends(require_admin)) -> list[dict]:
-    if settings.demo_mode:
-        return [
-            {"name": "ivr-menu", "prompt_path": "pbix/ivr-menu", "size_bytes": 48200, "simulated": True},
-            {"name": "wrong-button", "prompt_path": "pbix/wrong-button", "size_bytes": 24100, "simulated": True},
-        ]
     prompts_dir = _audio_prompts_dir()
     items = []
     for file_path in sorted(prompts_dir.iterdir()):
@@ -1555,14 +1796,6 @@ async def upload_audio_prompt(
         raise HTTPException(status_code=400, detail="Uploaded audio file is empty")
     if len(payload) > MAX_AUDIO_BYTES:
         raise HTTPException(status_code=413, detail="Audio file exceeds 10 MB limit")
-    if settings.demo_mode:
-        return {
-            "name": clean_name,
-            "prompt_path": f"pbix/{clean_name}",
-            "size_bytes": len(payload),
-            "simulated": True,
-            "message": "Demo mode: audio prompt validated without writing files to disk.",
-        }
     require_config_writes()
     prompts_dir = _audio_prompts_dir()
     target = prompts_dir / f"{clean_name}{ext}"
@@ -1580,14 +1813,14 @@ async def upload_audio_prompt(
 @app.get("/api/config/status")
 def config_status(_: None = Depends(require_admin)) -> dict:
     return {
-        "demo_mode": settings.demo_mode,
-        "writes_enabled": settings.config_write_enabled and not settings.demo_mode,
-        "live_actions_enabled": settings.live_actions_enabled and not settings.demo_mode,
+        "writes_enabled": settings.config_write_enabled,
+        "live_actions_enabled": settings.live_actions_enabled,
         "endpoint_creation_enabled": endpoint_creation_enabled(),
-        "asterisk_directory_present": None if settings.demo_mode else settings.asterisk_dir.is_dir(),
-        "ami_configured": None if settings.demo_mode else bool(settings.ami_username and settings.ami_password),
-        "cdr_csv_path": None if settings.demo_mode else str(settings.cdr_csv_path),
-        "cdr_csv_available": None if settings.demo_mode else settings.cdr_csv_path.is_file() and os.access(settings.cdr_csv_path, os.R_OK),
+        "reload_enabled": settings.reload_enabled,
+        "asterisk_directory_present": settings.asterisk_dir.is_dir(),
+        "ami_configured": bool(settings.ami_username and settings.ami_password),
+        "cdr_csv_path": str(settings.cdr_csv_path),
+        "cdr_csv_available": settings.cdr_csv_path.is_file() and os.access(settings.cdr_csv_path, os.R_OK),
     }
 
 
@@ -1599,8 +1832,8 @@ async def live_websocket(websocket: WebSocket) -> None:
     await websocket.accept()
     try:
         while True:
-            channels = "\n".join(DEMO_CHANNELS) if settings.demo_mode else await ami.command("core show channels concise")
-            await websocket.send_json({"channels": channels, "at": utc_now(), "simulated": settings.demo_mode})
+            channels = await ami.command("core show channels concise")
+            await websocket.send_json({"channels": channels, "at": utc_now()})
             await asyncio.sleep(3)
     except (WebSocketDisconnect, AMIError):
         await websocket.close()

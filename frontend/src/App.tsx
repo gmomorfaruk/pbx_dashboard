@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import {
-  Activity, ArrowDownToLine, ArrowUpRight, BadgeCheck, BarChart3, Bell, Cable, Check, ChevronDown,
+  Activity, ArrowDownToLine, ArrowUpRight, BadgeCheck, BarChart3, Bell, Cable, Check, ChevronDown, Delete,
   CircleHelp, Clock3, LayoutDashboard, LockKeyhole, LogOut,
-  Megaphone, MessageSquareText, Network, Pencil, Plus, Radio, RefreshCw, Search,
+  Megaphone, MessageSquareText, Network, Pencil, Phone, Plus, Radio, RefreshCw, Search,
   ShieldCheck, Siren, Smartphone, Trash2, Users, X,
 } from 'lucide-react';
 import { api, json } from './api';
@@ -15,7 +15,7 @@ type Extension = {
   number: string; display_name: string; codecs: string; max_contacts: number;
   qualify_frequency: number; allow_outbound: number; department_id: number | null;
   department: string | null; priority: number; available: number; managed: number;
-  discovered: boolean; registration: string; contact: string | null;
+  discovered: boolean; registration: string; contact: string | null; rtt: string | null;
 };
 type ExtensionForm = {
   number: string; display_name: string; password: string; codecs: Codec[];
@@ -35,7 +35,7 @@ type CallAnalytics = {
 };
 type Recording = {
   id: string; path: string; filename: string; size_bytes: number; modified_at: string;
-  timestamp: string | null; caller: string | null; callee: string | null; simulated?: boolean;
+  timestamp: string | null; caller: string | null; callee: string | null;
 };
 type BroadcastPreviewResult = {
   preview_only: boolean; delivery_enabled: boolean; sent: boolean; called: boolean;
@@ -44,7 +44,7 @@ type BroadcastPreviewResult = {
 type SmsCampaign = {
   id: number; status: 'queued' | 'sending' | 'completed' | 'partial' | 'failed' | 'cancelled';
   total: number; submitted: number; failed: number; pending: number; cancelled: number;
-  simulated: boolean; created_at: string; message: string;
+  created_at: string; message: string;
   results: { number: string; status: string; error: string | null; response: string | null }[];
 };
 
@@ -95,7 +95,7 @@ function parsePhoneList(value: string): string[] {
   return [...new Set(value.split(/[\s,;]+/).map(number => number.trim()).filter(Boolean))];
 }
 
-function Login({ onLogin, demoMode }: { onLogin: () => void; demoMode: boolean }) {
+function Login({ onLogin }: { onLogin: () => void }) {
   const [username, setUsername] = useState('admin');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
@@ -118,15 +118,16 @@ function Login({ onLogin, demoMode }: { onLogin: () => void; demoMode: boolean }
         {error && <p className="rounded-lg bg-rose-50 p-3 text-xs text-rose-700">{error}</p>}
         <button className="btn btn-primary w-full py-3" disabled={busy}>{busy ? 'Signing in…' : 'Sign in securely'}<LockKeyhole size={15} /></button>
       </form>
-      {demoMode && <p className="mt-5 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">Offline demo mode is enabled. No actions will reach Asterisk.</p>}
       <p className="mt-5 text-center text-[11px] text-slate-400">Credentials are configured by the server administrator.</p>
     </div>
   </main>;
 }
 
-function OverviewPage({ go }: { go: (page: PageId) => void }) {
+function OverviewPage({ go, reloadEnabled }: { go: (page: PageId) => void; reloadEnabled: boolean }) {
   const [overview, setOverview] = useState<{ active_channels: number; channels: string[]; dongle: string; extensions: number; messages: number } | null>(null);
   const [error, setError] = useState('');
+  const [reloadMessage, setReloadMessage] = useState('');
+  const [reloadError, setReloadError] = useState('');
   const refresh = useCallback(async () => {
     try { setOverview(await api('/api/overview')); setError(''); }
     catch (e) { setError(e instanceof Error ? e.message : 'Could not load PBX overview'); }
@@ -145,9 +146,20 @@ function OverviewPage({ go }: { go: (page: PageId) => void }) {
     socket.onerror = () => setError('Live channel stream disconnected; HTTP refresh will continue.');
     return () => socket.close();
   }, []);
+  async function reloadPbx() {
+    if (!window.confirm('Reload the Asterisk dialplan, PJSIP module, and GSM dongle? Active calls or registrations may be affected.')) return;
+    setReloadMessage(''); setReloadError('');
+    try {
+      await api('/api/pbx/reload', json('POST'));
+      setReloadMessage('PBX reload completed.');
+    } catch (e) {
+      setReloadError(e instanceof Error ? e.message : 'PBX reload failed');
+    }
+  }
   return <>
-    <PageTitle eyebrow="Operations" title="Overview" detail="Live health and activity across your PBX." action={<button className="btn" onClick={() => void refresh()}><RefreshCw size={14} /> Refresh</button>} />
+    <PageTitle eyebrow="Operations" title="Overview" detail="Live health and activity across your PBX." action={<div className="flex gap-2"><button className="btn disabled:opacity-50" disabled={!reloadEnabled} title={reloadEnabled ? 'Reload allowlisted PBX services' : 'Set PBIX_RELOAD_ENABLED=1 on the backend to enable reload'} onClick={() => void reloadPbx()}><RefreshCw size={14} /> Reload PBX</button><button className="btn" onClick={() => void refresh()}><RefreshCw size={14} /> Refresh</button></div>} />
     {error && <div className="mb-5 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800">{error}. Check server connectivity and configuration.</div>}
+    {reloadError && <Alert text={reloadError} />}{reloadMessage && <Success text={reloadMessage} />}
     <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
       <StatCard label="Active channels" value={overview?.active_channels ?? '—'} icon={Activity} tone="blue" caption="Live Asterisk channels" />
       <StatCard label="SIP extensions" value={overview?.extensions ?? '—'} icon={Users} tone="violet" caption="Includes protected imports" />
@@ -164,7 +176,6 @@ function OverviewPage({ go }: { go: (page: PageId) => void }) {
           <button className="btn mt-4 w-full" onClick={() => go('dongle')}>Open dongle controls <ArrowUpRight size={14} /></button></div>
       </Card>
     </div>
-    <div className="mt-5 rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs leading-5 text-amber-900"><strong>Safety mode:</strong> The dashboard uses an isolated demo database. All PBX actions are simulated; no Asterisk commands or configuration changes are made.</div>
   </>;
 }
 
@@ -174,13 +185,14 @@ function StatCard({ label, value, icon: Icon, tone, caption }: { label: string; 
     <div className={`grid h-10 w-10 place-items-center rounded-xl ${tones[tone]}`}><Icon size={19} /></div></div><p className="mt-3 text-[11px] text-slate-400">{caption}</p></Card>;
 }
 
-function UsersPage({ demoMode, liveActionsEnabled, configWritesEnabled, endpointCreateEnabled }: {
-  demoMode: boolean; liveActionsEnabled: boolean; configWritesEnabled: boolean; endpointCreateEnabled: boolean;
+function UsersPage({ liveActionsEnabled, configWritesEnabled, endpointCreateEnabled }: {
+  liveActionsEnabled: boolean; configWritesEnabled: boolean; endpointCreateEnabled: boolean;
 }) {
   const [extensions, setExtensions] = useState<Extension[]>([]);
   const [departments, setDepartments] = useState<Department[]>([]);
   const [selectedMembers, setSelectedMembers] = useState<Record<number, string>>({});
   const [newDept, setNewDept] = useState('');
+  const [editingDepartment, setEditingDepartment] = useState<number | null>(null);
   const [editing, setEditing] = useState<string | null>(null);
   const [notice, setNotice] = useState('');
   const [createdSecret, setCreatedSecret] = useState('');
@@ -190,7 +202,7 @@ function UsersPage({ demoMode, liveActionsEnabled, configWritesEnabled, endpoint
     max_contacts: 1, qualify_frequency: 60, allow_outbound: false,
     department_id: '', priority: 1, available: true,
   });
-  const canCreate = demoMode || endpointCreateEnabled;
+  const canCreate = endpointCreateEnabled;
   const refresh = useCallback(async () => {
     try { const [users, teams] = await Promise.all([api<Extension[]>('/api/extensions'), api<Department[]>('/api/departments')]); setExtensions(users); setDepartments(teams); setError(''); }
     catch (e) { setError(e instanceof Error ? e.message : 'Could not load SIP users'); }
@@ -226,8 +238,22 @@ function UsersPage({ demoMode, liveActionsEnabled, configWritesEnabled, endpoint
   }
   async function addDepartment(event: FormEvent) {
     event.preventDefault();
-    try { await api('/api/departments', json('POST', { name: newDept })); setNewDept(''); await refresh(); }
+    try {
+      await api(editingDepartment ? `/api/departments/${editingDepartment}` : '/api/departments', json(editingDepartment ? 'PUT' : 'POST', { name: newDept }));
+      setNewDept(''); setEditingDepartment(null); await refresh();
+    }
     catch (e) { setError(e instanceof Error ? e.message : 'Department creation failed'); }
+  }
+  async function reorderMembers(departmentId: number, members: Extension[], index: number, offset: -1 | 1) {
+    const target = index + offset;
+    if (target < 0 || target >= members.length) return;
+    const ordered = members.map(member => member.number);
+    [ordered[index], ordered[target]] = [ordered[target], ordered[index]];
+    try {
+      await api(`/api/departments/${departmentId}/priorities`, json('PUT', { extensions: ordered }));
+      setNotice('Group priority order updated in AstDB.');
+      await refresh();
+    } catch (e) { setError(e instanceof Error ? e.message : 'Could not update group priority'); }
   }
   async function addExtension(event: FormEvent) {
     event.preventDefault(); setNotice(''); setError('');
@@ -237,7 +263,7 @@ function UsersPage({ demoMode, liveActionsEnabled, configWritesEnabled, endpoint
         password: form.password || undefined,
         department_id: form.department_id ? Number(form.department_id) : null,
       };
-      const result = await api<{ extension?: string; updated?: string; password?: string; simulated?: boolean; message?: string }>(
+      const result = await api<{ extension?: string; updated?: string; password?: string }>(
         editing ? `/api/extensions/${editing}` : '/api/extensions',
         json(editing ? 'PUT' : 'POST', body),
       );
@@ -247,23 +273,19 @@ function UsersPage({ demoMode, liveActionsEnabled, configWritesEnabled, endpoint
   } else {
     setCreatedSecret('');
   }
-  setNotice(result.simulated
-    ? result.message || `Demo extension ${number} saved; no PBX config was changed.`
-    : editing ? `Extension ${number} updated.` : `Extension ${number} created. Save the SIP password below now.`);
+  setNotice(editing ? `Extension ${number} updated.` : `Extension ${number} created. Save the SIP password below now.`);
       resetForm(); await refresh();
     } catch (e) { setError(e instanceof Error ? e.message : 'Extension save failed'); }
   }
   async function deleteExtension(item: Extension) {
-    const localOnly = !demoMode && !item.managed;
-    const warning = demoMode
-      ? ' This removes only the demo entry.'
-      : localOnly
-        ? ' This removes only its local dashboard record; Asterisk configuration will not be changed.'
-        : ' Asterisk configuration will be updated.';
+    const localOnly = !item.managed;
+    const warning = localOnly
+      ? ' This removes only its local dashboard record; Asterisk configuration will not be changed.'
+      : ' Asterisk configuration will be updated.';
     if (!window.confirm(`${localOnly ? 'Remove imported extension' : 'Delete extension'} ${item.number}?${warning}`)) return;
     try {
-      const result = await api<{ deleted: string; simulated?: boolean; local_only?: boolean; message?: string }>(`/api/extensions/${item.number}`, json('DELETE'));
-      setNotice(result.message || (result.simulated ? `Demo extension ${result.deleted} deleted; no PBX config was changed.` : `Extension ${result.deleted} deleted.`));
+      const result = await api<{ deleted: string; local_only?: boolean; message?: string }>(`/api/extensions/${item.number}`, json('DELETE'));
+      setNotice(result.message || `Extension ${result.deleted} deleted.`);
       if (editing === item.number) resetForm();
       await refresh();
     } catch (e) { setError(e instanceof Error ? e.message : 'Extension deletion failed'); }
@@ -273,36 +295,12 @@ function UsersPage({ demoMode, liveActionsEnabled, configWritesEnabled, endpoint
     try { await api(`/api/departments/${id}`, json('DELETE')); await refresh(); }
     catch (e) { setError(e instanceof Error ? e.message : 'Could not delete department'); }
   }
-  async function setMemberPriority(item: Extension, nextPriority: number) {
-    setError('');
-    setNotice('');
-    const clamped = Math.max(1, Math.min(1000, Math.round(nextPriority)));
-    try {
-      const body = {
-        number: item.number,
-        display_name: item.display_name,
-        codecs: parseCodecs(item.codecs),
-        max_contacts: item.max_contacts,
-        qualify_frequency: item.qualify_frequency,
-        allow_outbound: Boolean(item.allow_outbound),
-        department_id: item.department_id,
-        priority: clamped,
-        available: Boolean(item.available),
-      };
-      await api(`/api/extensions/${item.number}`, json('PUT', body));
-      setNotice(`Updated extension ${item.number} priority to ${clamped}.`);
-      await refresh();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Could not update member priority');
-    }
-  }
-
   async function setMemberDepartment(item: Extension, nextDeptId: number | null): Promise<boolean> {
     setError('');
     setNotice('');
     try {
       await api(`/api/extensions/${item.number}/department`, json('PUT', { department_id: nextDeptId }));
-      setNotice(`Updated group assignment for extension ${item.number}. This change is local and did not write Asterisk configuration.`);
+      setNotice(`Updated group assignment for extension ${item.number} in AstDB.`);
       await refresh();
       return true;
     } catch (e) {
@@ -328,8 +326,8 @@ function UsersPage({ demoMode, liveActionsEnabled, configWritesEnabled, endpoint
   return <>
     <PageTitle eyebrow="People & endpoints" title="SIP users" detail="Live PJSIP endpoints are discovered from Asterisk; dashboard settings remain local." action={<button className="btn" onClick={() => void refresh()}><RefreshCw size={14} /> Refresh</button>} />
     {error && <Alert text={error} />}
-    {!demoMode && !endpointCreateEnabled && <div role="status" className="mb-4 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs leading-5 text-amber-900">
-      Live SIP user creation is disabled. On the PBX backend, enable <code>PBIX_ENDPOINT_CREATE_ENABLED=1</code> only after reviewing Asterisk configuration and backup-directory access. This is separate from read-only live actions; group assignments below remain local and do not write Asterisk configuration.
+    {!endpointCreateEnabled && <div role="status" className="mb-4 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs leading-5 text-amber-900">
+      Live SIP user creation is disabled. On the PBX backend, enable <code>PBIX_ENDPOINT_CREATE_ENABLED=1</code> only after reviewing Asterisk configuration and backup-directory access. This is separate from read-only live actions.
     </div>}
     {notice && (
   <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-800">
@@ -363,11 +361,11 @@ function UsersPage({ demoMode, liveActionsEnabled, configWritesEnabled, endpoint
       <Card><CardHeading title="Extensions" detail="Imported endpoints remain protected until explicitly managed." action={<span className="pill bg-slate-100 text-slate-600">{extensions.length} endpoints</span>} />
         <div className="table-wrap"><table><thead><tr><th>Extension</th><th>Department</th><th>Registration</th><th>Priority</th><th>Outbound GSM</th><th>Availability</th><th></th></tr></thead>
           <tbody>{extensions.map(item => <tr key={item.number}><td><div className="font-semibold text-ink">{item.display_name}</div><div className="mt-0.5 text-[11px] text-slate-400">{item.number}{item.discovered ? ' · live from Asterisk' : !item.managed && ' · local / unverified'}</div></td>
-            <td>{item.department || <span className="text-slate-400">Unassigned</span>}</td><td><span className={`pill ${item.registration === 'Avail' ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-500'}`}>{item.registration}</span></td>
+            <td>{item.department || <span className="text-slate-400">Unassigned</span>}</td><td><span className={`pill ${item.registration === 'Avail' ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-500'}`}>{item.registration}{item.rtt && <span className="ml-1">· RTT {item.rtt}</span>}</span></td>
             <td>{item.priority}</td><td>{item.allow_outbound ? 'Allowed' : 'Blocked'}</td><td>{item.available ? 'Available' : 'Disabled'}</td>
             <td><div className="flex items-center gap-1">
-              <button className="btn px-2 py-1.5 text-[11px] disabled:cursor-not-allowed disabled:opacity-50" disabled={!demoMode && (!configWritesEnabled || !item.managed)} title={demoMode ? 'Edit demo extension' : item.managed ? 'Edit managed extension' : 'Imported extension is protected until it is reconciled'} onClick={() => beginEdit(item)}><Pencil size={12} /> Edit</button>
-              <button className="btn btn-danger px-2 py-1.5 text-[11px] disabled:cursor-not-allowed disabled:opacity-50" disabled={!demoMode && (item.managed ? !configWritesEnabled : item.discovered)} title={demoMode ? 'Delete demo entry' : item.managed ? configWritesEnabled ? 'Delete managed extension and update Asterisk configuration' : 'Asterisk config writes are disabled' : item.discovered ? 'Asterisk-discovered endpoints cannot be removed from the dashboard' : 'Remove imported dashboard record only; Asterisk configuration is unchanged'} onClick={() => void deleteExtension(item)}><Trash2 size={12} /> Delete</button>
+              <button className="btn px-2 py-1.5 text-[11px] disabled:cursor-not-allowed disabled:opacity-50" disabled={!configWritesEnabled || !item.managed} title={item.managed ? configWritesEnabled ? 'Edit managed extension' : 'Asterisk config writes are disabled' : 'Imported extension is protected until it is reconciled'} onClick={() => beginEdit(item)}><Pencil size={12} /> Edit</button>
+              <button className="btn btn-danger px-2 py-1.5 text-[11px] disabled:cursor-not-allowed disabled:opacity-50" disabled={item.managed ? !configWritesEnabled : item.discovered || (item.department_id !== null && !configWritesEnabled)} title={item.managed ? configWritesEnabled ? 'Delete managed extension and update Asterisk configuration' : 'Asterisk config writes are disabled' : item.discovered ? 'Asterisk-discovered endpoints cannot be removed from the dashboard' : item.department_id !== null && !configWritesEnabled ? 'Enable Asterisk config writes to clean up its group assignment' : 'Remove imported dashboard record only; Asterisk configuration is unchanged'} onClick={() => void deleteExtension(item)}><Trash2 size={12} /> Delete</button>
               <button className="btn px-2 py-1.5 text-[11px] disabled:cursor-not-allowed disabled:opacity-50" disabled={!liveActionsEnabled} title={liveActionsEnabled ? 'Force unregister contact' : 'Disabled in read-only mode'} onClick={() => void unregister(item.number)}>Unregister</button>
             </div></td></tr>)}</tbody></table>
           {!extensions.length && <Empty>No SIP extensions are recorded.</Empty>}</div>
@@ -380,35 +378,35 @@ function UsersPage({ demoMode, liveActionsEnabled, configWritesEnabled, endpoint
             <label className="block text-xs font-semibold text-slate-600">SIP password<input className="field mt-1" type="password" minLength={16} maxLength={128} value={form.password} onChange={e => setForm({ ...form, password: e.target.value })} placeholder={editing ? 'Leave blank to keep current password' : 'Generated automatically if blank'} autoComplete="new-password" /></label>
             <div className="grid grid-cols-2 gap-3"><label className="text-xs font-semibold text-slate-600">Department<select className="field mt-1" value={form.department_id} onChange={e => setForm({ ...form, department_id: e.target.value })}><option value="">None</option>{departments.map(d => <option key={d.id} value={d.id}>{d.name}</option>)}</select></label>
               <label className="text-xs font-semibold text-slate-600">Priority rank<input className="field mt-1" type="number" min="1" max="1000" value={form.priority} onChange={e => setForm({ ...form, priority: Number(e.target.value) })} /></label></div>
-            <div className="grid grid-cols-2 gap-3"><label className="text-xs font-semibold text-slate-600">Max contacts<input className="field mt-1" type="number" min="1" max="10" value={form.max_contacts} onChange={e => setForm({ ...form, max_contacts: Number(e.target.value) })} /></label>
-              <label className="text-xs font-semibold text-slate-600">Qualify interval (sec)<input className="field mt-1" type="number" min="0" max="3600" value={form.qualify_frequency} onChange={e => setForm({ ...form, qualify_frequency: Number(e.target.value) })} /></label></div>
+            <div className="grid grid-cols-2 gap-3"><label className="text-xs font-semibold text-slate-600">Qualify interval (sec)<input className="field mt-1" type="number" min="0" max="3600" value={form.qualify_frequency} onChange={e => setForm({ ...form, qualify_frequency: Number(e.target.value) })} /></label></div>
             <fieldset><legend className="mb-1 text-xs font-semibold text-slate-600">Allowed codecs</legend><div className="flex gap-4 text-xs text-slate-600">{(['ulaw', 'alaw', 'opus'] as const).map(codec => <label key={codec} className="flex items-center gap-1.5"><input type="checkbox" checked={form.codecs.includes(codec)} onChange={e => setForm({ ...form, codecs: e.target.checked ? [...form.codecs, codec] : form.codecs.filter(value => value !== codec) })} />{codec}</label>)}</div></fieldset>
             <div className="flex flex-wrap gap-4 text-xs text-slate-600"><label className="flex items-center gap-1.5"><input type="checkbox" checked={form.allow_outbound} onChange={e => setForm({ ...form, allow_outbound: e.target.checked })} />Allow outbound GSM</label>
               <label className="flex items-center gap-1.5"><input type="checkbox" checked={form.available} onChange={e => setForm({ ...form, available: e.target.checked })} />Include in routing</label></div>
             {!editing && <p className="text-[11px] leading-5 text-slate-400">A strong SIP password is generated automatically. It is shown once and encrypted at rest.</p>}
-            <div className="flex gap-2"><button className="btn btn-primary flex-1 disabled:cursor-not-allowed disabled:opacity-50" disabled={editing ? !demoMode && !configWritesEnabled : !canCreate} title={editing ? 'Save extension settings' : canCreate ? 'Create SIP user' : 'Enable PBIX_ENDPOINT_CREATE_ENABLED=1 and verify Asterisk config and backup access on the PBX backend'}>{editing ? 'Save changes' : <><Plus size={14} /> Create SIP user</>}</button>
+            <div className="flex gap-2"><button className="btn btn-primary flex-1 disabled:cursor-not-allowed disabled:opacity-50" disabled={editing ? !configWritesEnabled : !canCreate} title={editing ? 'Save extension settings' : canCreate ? 'Create SIP user' : 'Enable PBIX_ENDPOINT_CREATE_ENABLED=1 and verify Asterisk config and backup access on the PBX backend'}>{editing ? 'Save changes' : <><Plus size={14} /> Create SIP user</>}</button>
               {editing && <button type="button" className="btn" onClick={resetForm}>Cancel</button>}</div>
           </form>
         </Card>
         <Card><CardHeading title="Departments & group priorities" detail="Assign users to groups and adjust member priority anytime." />
-          <form onSubmit={addDepartment} className="flex gap-2 p-4"><input className="field" placeholder="e.g. Support" value={newDept} onChange={e => setNewDept(e.target.value)} required /><button className="btn btn-primary"><Plus size={15} /> Add</button></form>
+          <form onSubmit={addDepartment} className="flex gap-2 p-4"><input className="field" placeholder="e.g. Support" value={newDept} onChange={e => setNewDept(e.target.value)} required /><button className="btn btn-primary" disabled={!configWritesEnabled}>{editingDepartment ? 'Save group' : <><Plus size={15} /> Add group</>}</button>{editingDepartment !== null && <button type="button" className="btn" onClick={() => { setEditingDepartment(null); setNewDept(''); }}>Cancel</button>}</form>
           <div className="divide-y divide-slate-100">{departments.map(d => {
             const members = extensions
               .filter(ext => ext.department_id === d.id)
               .sort((a, b) => a.priority - b.priority || a.number.localeCompare(b.number));
             const candidates = extensions.filter(ext => ext.department_id !== d.id);
-            const canEditMember = (ext: Extension) => demoMode || (configWritesEnabled && Boolean(ext.managed));
+            const canEditMember = (ext: Extension) => configWritesEnabled && Boolean(ext.managed);
             return (
               <div key={d.id} className="px-5 py-3.5 text-sm">
                 <div className="flex items-center justify-between">
                   <div className="font-semibold text-ink">{d.name} <span className="ml-1.5 text-[11px] font-normal text-slate-400">({members.length} {members.length === 1 ? 'member' : 'members'})</span></div>
-                  <button aria-label={`Delete ${d.name}`} className="text-slate-400 hover:text-rose-600" onClick={() => void deleteDepartment(d.id)}><X size={15} /></button>
+                  <div className="flex items-center gap-2"><button aria-label={`Edit ${d.name}`} className="text-slate-400 hover:text-primary" disabled={!configWritesEnabled} onClick={() => { setEditingDepartment(d.id); setNewDept(d.name); }}><Pencil size={14} /></button><button aria-label={`Delete ${d.name}`} className="text-slate-400 hover:text-rose-600" disabled={!configWritesEnabled} onClick={() => void deleteDepartment(d.id)}><X size={15} /></button></div>
                 </div>
                 <form onSubmit={event => void addMemberToDepartment(event, d.id)} className="mt-3 flex gap-2">
                   <select
                     className="field min-w-0 flex-1"
                     aria-label={`SIP user to add to ${d.name}`}
                     value={selectedMembers[d.id] || ''}
+                    disabled={!configWritesEnabled}
                     onChange={event => setSelectedMembers(current => ({ ...current, [d.id]: event.target.value }))}
                     required
                   >
@@ -417,12 +415,12 @@ function UsersPage({ demoMode, liveActionsEnabled, configWritesEnabled, endpoint
                       {candidate.display_name} · {candidate.number}{candidate.department ? ` (move from ${candidate.department})` : ''}
                     </option>)}
                   </select>
-                  <button className="btn" disabled={!candidates.length || !selectedMembers[d.id]} title="Assign locally; does not write Asterisk configuration">
+                  <button className="btn" disabled={!configWritesEnabled || !candidates.length || !selectedMembers[d.id]} title={configWritesEnabled ? 'Update group priority in AstDB' : 'Enable Asterisk config writes to edit groups'}>
                     <Plus size={14} /> Add user
                   </button>
                 </form>
                 <div className="mt-2.5 space-y-1.5">
-                  {members.map(member => (
+                  {members.map((member, priorityIndex) => (
                     <div key={member.number} className="flex items-center justify-between gap-2 rounded-lg border border-slate-100 bg-slate-50/70 px-3 py-1.5 text-xs">
                       <div className="min-w-0">
                         <span className="font-semibold text-ink">{member.display_name}</span>
@@ -433,26 +431,27 @@ function UsersPage({ demoMode, liveActionsEnabled, configWritesEnabled, endpoint
                         <button
                           type="button"
                           className="btn px-1.5 py-0.5 text-[11px] disabled:opacity-40"
-                          disabled={!canEditMember(member) || member.priority <= 1}
+                          disabled={!configWritesEnabled || priorityIndex === 0}
                           title={canEditMember(member) ? 'Higher priority (lower number)' : 'Enable config writes and manage extension first'}
-                          onClick={() => void setMemberPriority(member, member.priority - 1)}
+                          onClick={() => void reorderMembers(d.id, members, priorityIndex, -1)}
                         >
                           -
                         </button>
-                        <span className="w-7 text-center font-mono font-semibold text-ink">{member.priority}</span>
+                        <span className="w-7 text-center font-mono font-semibold text-ink">{priorityIndex + 1}</span>
                         <button
                           type="button"
                           className="btn px-1.5 py-0.5 text-[11px] disabled:opacity-40"
-                          disabled={!canEditMember(member) || member.priority >= 1000}
+                          disabled={!configWritesEnabled || priorityIndex === members.length - 1}
                           title={canEditMember(member) ? 'Lower priority (higher number)' : 'Enable config writes and manage extension first'}
-                          onClick={() => void setMemberPriority(member, member.priority + 1)}
+                          onClick={() => void reorderMembers(d.id, members, priorityIndex, 1)}
                         >
                           +
                         </button>
                         <button
                           type="button"
                           className="ml-1 text-[11px] text-slate-400 hover:text-rose-600 disabled:opacity-40"
-                          title="Remove from this group locally; does not write Asterisk configuration"
+                          title={configWritesEnabled ? 'Remove from group and update AstDB' : 'Enable config writes to edit groups'}
+                          disabled={!configWritesEnabled}
                           onClick={() => void setMemberDepartment(member, null)}
                         >
                           Remove
@@ -530,8 +529,7 @@ function RoutingPage({ configWritesEnabled }: { configWritesEnabled: boolean }) 
     <div className="grid gap-5 xl:grid-cols-[1.3fr_.7fr]">
       <Card><CardHeading title="Route builder" detail="Generated into the isolated pbix-from-gsm dialplan context." />
         <div className="p-5">
-          <div className="mb-5 grid gap-3 sm:grid-cols-2"><button onClick={() => setRouting({ ...routing, mode: 'sequential' })} className={`rounded-xl border p-4 text-left ${routing.mode === 'sequential' ? 'border-primary bg-blue-50/60' : 'border-slate-200'}`}><div className="font-semibold text-sm">Sequential priority</div><p className="mt-1 text-xs text-muted">Ring users one at a time by priority.</p></button>
-            <button onClick={() => setRouting({ ...routing, mode: 'simultaneous' })} className={`rounded-xl border p-4 text-left ${routing.mode === 'simultaneous' ? 'border-primary bg-blue-50/60' : 'border-slate-200'}`}><div className="font-semibold text-sm">Simultaneous ring</div><p className="mt-1 text-xs text-muted">Ring selected department users together.</p></button></div>
+          <div className="mb-5 rounded-xl border border-primary bg-blue-50/60 p-4"><div className="font-semibold text-sm">Strict sequential priority</div><p className="mt-1 text-xs text-muted">Each selected group's registered extensions are rung one at a time in AstDB priority order.</p></div>
           <label className="mb-4 flex items-center gap-2 text-xs font-semibold text-slate-600"><input type="checkbox" checked={routing.business_hours.enabled} onChange={e => setRouting({ ...routing, business_hours: { ...routing.business_hours, enabled: e.target.checked } })} /> Enable business-hours and after-hours routing</label>
           {routing.business_hours.enabled && <div className="mb-4 grid gap-3 rounded-xl border border-slate-200 p-4 sm:grid-cols-4">
             <label className="text-xs font-semibold text-slate-600">Opens<input className="field mt-1" type="time" value={routing.business_hours.start} onChange={e => setRouting({ ...routing, business_hours: { ...routing.business_hours, start: e.target.value } })} /></label>
@@ -573,7 +571,10 @@ function Notice({ icon: Icon, title, text }: { icon: typeof ShieldCheck; title: 
 }
 
 function NetworkPage({ configWritesEnabled }: { configWritesEnabled: boolean }) {
-  const [network, setNetwork] = useState({ mode: 'static', public_ip: '', local_subnets: [] as string[], ddns_hostname: '', transport_name: 'pbix-transport-udp' });
+  const [network, setNetwork] = useState({
+    mode: 'static', public_ip: '', private_ip: '', vpn_ip: '',
+    local_subnets: [] as string[], ddns_hostname: '', transport_name: 'pbix-transport-udp',
+  });
   const [subnets, setSubnets] = useState('');
   const [history, setHistory] = useState<{ id: number; public_ip: string; created_at: string }[]>([]);
   const [checklist, setChecklist] = useState<{ ports: { protocol: string; port: string; purpose: string }[]; ufw: string; mikrotik: string; note: string } | null>(null);
@@ -588,7 +589,7 @@ function NetworkPage({ configWritesEnabled }: { configWritesEnabled: boolean }) 
   useEffect(() => { void refresh(); }, [refresh]);
   async function detect() {
     setError(''); setNotice('');
-    try { const result = await api<{ public_ip: string; simulated?: boolean }>('/api/network/detect', json('POST')); setNetwork({ ...network, public_ip: result.public_ip }); setNotice(result.simulated ? `Demo sample address: ${result.public_ip} (not detected from this server).` : `Detected ${result.public_ip}`); setHistory(await api('/api/network/history')); }
+    try { const result = await api<{ public_ip: string }>('/api/network/detect', json('POST')); setNetwork({ ...network, public_ip: result.public_ip }); setNotice(`Detected ${result.public_ip}`); setHistory(await api('/api/network/history')); }
     catch (e) { setError(e instanceof Error ? e.message : 'IP detection failed'); }
   }
   async function save(apply: boolean) {
@@ -601,12 +602,17 @@ function NetworkPage({ configWritesEnabled }: { configWritesEnabled: boolean }) 
     <PageTitle eyebrow="Connectivity" title="Network & public IP" detail="Manage NAT-aware PJSIP transport settings for remote endpoints." />
     {error && <Alert text={error} />}{notice && <Success text={notice} />}
     <div className="grid gap-5 xl:grid-cols-[1.15fr_.85fr]">
-      <Card><CardHeading title="Public address" detail="Saved settings are not applied until you choose Apply." />
+      <Card><CardHeading title="PBX addresses" detail="Saved settings are not applied until you choose Apply." />
         <div className="space-y-5 p-5">
           <div className="flex gap-2 rounded-xl bg-slate-100 p-1"><button onClick={() => setNetwork({ ...network, mode: 'static' })} className={`flex-1 rounded-lg py-2 text-xs font-bold ${network.mode === 'static' ? 'bg-white text-ink shadow-sm' : 'text-slate-500'}`}>Static IP</button><button onClick={() => setNetwork({ ...network, mode: 'ddns' })} className={`flex-1 rounded-lg py-2 text-xs font-bold ${network.mode === 'ddns' ? 'bg-white text-ink shadow-sm' : 'text-slate-500'}`}>Dynamic DNS</button></div>
           {network.mode === 'static' ? <div><label className="mb-1.5 block text-xs font-semibold text-slate-600">Public IPv4 / IPv6 address</label><div className="flex gap-2"><input className="field" value={network.public_ip} onChange={e => setNetwork({ ...network, public_ip: e.target.value })} placeholder="203.0.113.10" /><button className="btn" onClick={() => void detect()}><Search size={14} /> Detect</button></div></div> :
             <label className="block text-xs font-semibold text-slate-600">DDNS hostname<input className="field mt-1.5" value={network.ddns_hostname} onChange={e => setNetwork({ ...network, ddns_hostname: e.target.value })} placeholder="pbx.example.net" /><span className="mt-1 block font-normal text-slate-400">Asterisk DNS manager refresh interval is set to 60 seconds.</span></label>}
+          <div className="grid gap-3 sm:grid-cols-2">
+            <label className="text-xs font-semibold text-slate-600">Private / LAN IP<input className="field mt-1.5" value={network.private_ip} onChange={e => setNetwork({ ...network, private_ip: e.target.value })} placeholder="Private PBX address" /></label>
+            <label className="text-xs font-semibold text-slate-600">VPN / Tailscale IP<input className="field mt-1.5" value={network.vpn_ip} onChange={e => setNetwork({ ...network, vpn_ip: e.target.value })} placeholder="VPN PBX address" /></label>
+          </div>
           <label className="block text-xs font-semibold text-slate-600">Local subnets (comma-separated CIDR)<input className="field mt-1.5" value={subnets} onChange={e => setSubnets(e.target.value)} placeholder="192.168.0.0/16, 100.64.0.0/10" /></label>
+          <p className="text-[11px] leading-5 text-slate-400">The private and VPN addresses are also added as host routes. Add endpoint network ranges above as CIDR so Asterisk recognizes the full LAN/VPN subnet.</p>
           <label className="block text-xs font-semibold text-slate-600">PJSIP transport section name<input className="field mt-1.5" value={network.transport_name} onChange={e => setNetwork({ ...network, transport_name: e.target.value })} placeholder="pbix-transport-udp" /></label>
           <div className="flex justify-end gap-2 border-t border-slate-100 pt-4"><button className="btn" onClick={() => void save(false)}>Save settings</button><button className="btn btn-primary disabled:cursor-not-allowed disabled:opacity-50" disabled={!configWritesEnabled} title={configWritesEnabled ? 'Apply network settings to Asterisk' : 'Asterisk configuration writes are disabled'} onClick={() => void save(true)}>Apply to PBX</button></div>
           <p className="text-[11px] leading-5 text-slate-400">Generated transport config uses allow_reload=no. Existing base transport definitions are not inspected or replaced by this dashboard.</p>
@@ -632,8 +638,11 @@ function CodeBlock({ title, text }: { title: string; text: string }) {
   return <div><div className="mb-1 flex justify-between text-[10px] font-bold uppercase tracking-wider text-slate-400">{title}<button onClick={() => void copy()} className="normal-case text-primary">{copied ? 'Copied' : 'Copy'}</button></div><code className="block break-all rounded-lg bg-[#17243a] p-3 text-[10px] leading-5 text-blue-100">{text}</code></div>;
 }
 
-function SMSPage({ demoMode, smsSendEnabled }: { demoMode: boolean; smsSendEnabled: boolean }) {
+function SMSPage({ smsSendEnabled }: { smsSendEnabled: boolean }) {
+  const messagePageSize = 500;
   const [messages, setMessages] = useState<Message[]>([]);
+  const [hasOlderMessages, setHasOlderMessages] = useState(false);
+  const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
   const [keys, setKeys] = useState<{ id: number; label: string; created_at: string; revoked_at: string | null }[]>([]);
   const [webhookUrl, setWebhookUrl] = useState('');
   const [webhookTokenConfigured, setWebhookTokenConfigured] = useState(false);
@@ -648,10 +657,10 @@ function SMSPage({ demoMode, smsSendEnabled }: { demoMode: boolean; smsSendEnabl
   const refresh = useCallback(async () => {
     try {
       const [m, k, webhook] = await Promise.all([
-        api<Message[]>('/api/messages'), api<typeof keys>('/api/keys'),
+        api<Message[]>(`/api/messages?limit=${messagePageSize}&offset=0`), api<typeof keys>('/api/keys'),
         api<{ url: string; token_configured: boolean }>('/api/webhook'),
       ]);
-      setMessages(m); setKeys(k); setWebhookUrl(webhook.url); setWebhookTokenConfigured(webhook.token_configured);
+      setMessages(m); setHasOlderMessages(m.length === messagePageSize); setKeys(k); setWebhookUrl(webhook.url); setWebhookTokenConfigured(webhook.token_configured);
     }
     catch (e) { setError(e instanceof Error ? e.message : 'Could not load SMS inbox'); }
   }, []);
@@ -677,15 +686,13 @@ function SMSPage({ demoMode, smsSendEnabled }: { demoMode: boolean; smsSendEnabl
     setError(''); setNotice('');
     setSendingSms(true);
     try {
-      const result = await api<{ simulated?: boolean }>('/api/messages/send', json('POST', {
+      await api('/api/messages/send', json('POST', {
         to: smsRecipient.trim(),
         message: smsMessage,
         source: 'dashboard',
       }));
       setSmsMessage('');
-      setNotice(result.simulated
-        ? 'Demo only: message recorded locally; no SMS was sent.'
-        : `SMS submitted to dongle0 for ${smsRecipient.trim()}. Carrier delivery is not confirmed.`);
+      setNotice(`SMS submitted to dongle0 for ${smsRecipient.trim()}. Carrier delivery is not confirmed.`);
       await refresh();
     } catch (e) {
       setError(`SMS not sent: ${e instanceof Error ? e.message : 'Could not send SMS'}`);
@@ -696,8 +703,20 @@ function SMSPage({ demoMode, smsSendEnabled }: { demoMode: boolean; smsSendEnabl
   async function sendReply(thread: string, phone: string) {
     const message = replies[thread] || '';
     if (!message.trim()) return;
-    try { const result = await api<{ simulated?: boolean }>(`/api/messages/${encodeURIComponent(thread)}/reply`, json('POST', { to: phone, message, source: 'dashboard' })); setReplies({ ...replies, [thread]: '' }); setNotice(result.simulated ? 'Demo reply recorded locally; no SMS was sent.' : 'SMS submitted to dongle0.'); await refresh(); }
+    try { await api(`/api/messages/${encodeURIComponent(thread)}/reply`, json('POST', { to: phone, message, source: 'dashboard' })); setReplies({ ...replies, [thread]: '' }); setNotice('SMS submitted to dongle0.'); await refresh(); }
     catch (e) { setError(e instanceof Error ? e.message : 'Could not send SMS'); }
+  }
+  async function loadOlderMessages() {
+    setLoadingOlderMessages(true);
+    try {
+      const older = await api<Message[]>(`/api/messages?limit=${messagePageSize}&offset=${messages.length}`);
+      setMessages(current => [...current, ...older.filter(message => !current.some(item => item.id === message.id))]);
+      setHasOlderMessages(older.length === messagePageSize);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not load older messages');
+    } finally {
+      setLoadingOlderMessages(false);
+    }
   }
   const threads = useMemo(() => {
     const grouped = new Map<string, Message[]>();
@@ -710,16 +729,21 @@ function SMSPage({ demoMode, smsSendEnabled }: { demoMode: boolean; smsSendEnabl
     <div className="grid gap-5 xl:grid-cols-[1.2fr_.8fr]">
       <Card><CardHeading title="SMS inbox" detail="Messages are grouped by sender number." />
         <div className="divide-y divide-slate-100">{threads.map(([thread, items]) => {
-          const latest = items[0]; return <div key={thread} className="p-5"><div className="flex items-start justify-between"><div><div className="font-semibold text-ink">{latest.phone_number}</div><div className="mt-1 text-[11px] text-slate-400">{new Date(latest.created_at).toLocaleString()} · {latest.department || 'Unassigned'}</div></div><span className={`pill ${latest.status === 'open' ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-500'}`}>{latest.status}</span></div>
-            <div className="mt-3 rounded-xl bg-slate-50 p-3 text-sm leading-5 text-slate-700">{latest.direction === 'inbound' ? '↙ ' : '↗ '}{latest.message}</div>
-            <div className="mt-3 flex gap-2"><input className="field" value={replies[thread] || ''} onChange={e => setReplies({ ...replies, [thread]: e.target.value })} placeholder="Write a reply…" /><button className="btn btn-primary disabled:cursor-not-allowed disabled:opacity-50" disabled={!demoMode && !smsSendEnabled} title={demoMode || smsSendEnabled ? 'Send SMS' : 'Outbound SMS is disabled by PBIX_SMS_SEND_ENABLED'} onClick={() => void sendReply(thread, latest.phone_number)}>Send</button></div>
+          const latest = items[0]; return <div key={thread} className="p-5"><div className="flex items-start justify-between"><div><div className="font-semibold text-ink">{latest.phone_number}</div><div className="mt-1 text-[11px] text-slate-400">{items.length} message{items.length === 1 ? '' : 's'} loaded · {latest.department || 'Unassigned'}</div></div><span className={`pill ${latest.status === 'open' ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-500'}`}>{latest.status}</span></div>
+            <div className="mt-3 space-y-2">{[...items].reverse().map(message => <div key={message.id} className={`max-w-[90%] rounded-xl p-3 text-sm leading-5 text-slate-700 ${message.direction === 'outbound' ? 'ml-auto bg-blue-50' : 'bg-slate-50'}`}>
+              <div className="mb-1 flex items-center justify-between gap-4 text-[10px] text-slate-400"><span>{message.direction === 'inbound' ? 'Incoming' : 'Outgoing'}</span><time>{new Date(message.created_at).toLocaleString()}</time></div>
+              <div className="whitespace-pre-wrap break-words">{message.message}</div>
+            </div>)}</div>
+            <div className="mt-3 flex gap-2"><input className="field" value={replies[thread] || ''} onChange={e => setReplies({ ...replies, [thread]: e.target.value })} placeholder="Write a reply…" /><button className="btn btn-primary disabled:cursor-not-allowed disabled:opacity-50" disabled={!smsSendEnabled} title={smsSendEnabled ? 'Send SMS' : 'Outbound SMS is disabled by PBIX_SMS_SEND_ENABLED'} onClick={() => void sendReply(thread, latest.phone_number)}>Send</button></div>
           </div>;
-        })}{!threads.length && <Empty>No SMS messages yet.</Empty>}</div>
+        })}{!threads.length && <Empty>No SMS messages yet.</Empty>}
+          {hasOlderMessages && <div className="p-4 text-center"><button className="btn disabled:cursor-not-allowed disabled:opacity-50" disabled={loadingOlderMessages} onClick={() => void loadOlderMessages()}>{loadingOlderMessages ? 'Loading…' : 'Load older messages'}</button></div>}
+        </div>
       </Card>
       <div className="space-y-5">
         <Card><CardHeading title="Send SMS" detail="Send a new message through the PBX SIM, with or without an existing conversation." />
           <form onSubmit={sendSms} className="space-y-3 p-5">
-            {!demoMode && !smsSendEnabled && <p role="status" className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs leading-5 text-amber-900">Outbound SMS is disabled. Set PBIX_SMS_SEND_ENABLED=1 and restart PBIX Server to enable SMS only; this does not enable calls or dongle controls.</p>}
+            {!smsSendEnabled && <p role="status" className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs leading-5 text-amber-900">Outbound SMS is disabled. Set PBIX_SMS_SEND_ENABLED=1 and restart PBIX Server to enable SMS only; this does not enable calls or dongle controls.</p>}
             <label className="block text-xs font-semibold text-slate-600">Recipient phone number
               <input className="field mt-1.5" type="tel" inputMode="tel" autoComplete="tel" required pattern="\+?[0-9]{7,16}" maxLength={17} value={smsRecipient} onChange={e => setSmsRecipient(e.target.value)} placeholder="+8801604419446" />
             </label>
@@ -727,7 +751,7 @@ function SMSPage({ demoMode, smsSendEnabled }: { demoMode: boolean; smsSendEnabl
               <textarea className="field mt-1.5 min-h-24 resize-y" required maxLength={1600} rows={3} value={smsMessage} onChange={e => setSmsMessage(e.target.value)} placeholder="Write your message…" />
             </label>
             <p className="text-[11px] leading-5 text-slate-400">Up to 1600 characters. Asterisk currently rejects line breaks, double quotes, and backslashes.</p>
-            <button type="submit" className="btn btn-primary disabled:cursor-not-allowed disabled:opacity-50" disabled={sendingSms}>{sendingSms ? 'Sending…' : 'Send SMS'}</button>
+            <button type="submit" className="btn btn-primary disabled:cursor-not-allowed disabled:opacity-50" disabled={!smsSendEnabled || sendingSms}>{sendingSms ? 'Sending…' : 'Send SMS'}</button>
           </form>
         </Card>
         <Card><CardHeading title="Website / WHMCS API" detail="Send message requests with a bearer key." />
@@ -750,7 +774,7 @@ function SMSPage({ demoMode, smsSendEnabled }: { demoMode: boolean; smsSendEnabl
   </>;
 }
 
-function BroadcastPage({ demoMode, smsSendEnabled }: { demoMode: boolean; smsSendEnabled: boolean }) {
+function BroadcastPage({ smsSendEnabled }: { smsSendEnabled: boolean }) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [extensions, setExtensions] = useState<Extension[]>([]);
   const [selectedSmsThreads, setSelectedSmsThreads] = useState<string[]>([]);
@@ -772,11 +796,11 @@ function BroadcastPage({ demoMode, smsSendEnabled }: { demoMode: boolean; smsSen
     [selectedSmsThreads, manualSmsNumbers],
   );
   const voiceNumbers = useMemo(() => parsePhoneList(externalVoiceNumbers), [externalVoiceNumbers]);
-  const availableExtensions = extensions.filter(extension => extension.available && (demoMode || extension.managed === 1));
+  const availableExtensions = extensions.filter(extension => extension.available && extension.managed === 1);
   const totalRecipients = smsNumbers.length + selectedExtensions.length + voiceNumbers.length;
   const hasVoiceRecipients = selectedExtensions.length + voiceNumbers.length > 0;
   const canSendSms = smsNumbers.length > 0
-    && Boolean(smsMessage.trim()) && (demoMode || smsSendEnabled);
+    && Boolean(smsMessage.trim()) && smsSendEnabled;
   const canReview = totalRecipients > 0
     && (!smsNumbers.length || Boolean(smsMessage.trim()))
     && (!hasVoiceRecipients || Boolean(voiceScript.trim()));
@@ -899,7 +923,7 @@ function BroadcastPage({ demoMode, smsSendEnabled }: { demoMode: boolean; smsSen
     <div role="status" className="mb-5 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm leading-5 text-amber-900">
       <strong>SMS:</strong> send the same message to selected phone numbers through dongle0 after reviewing and confirming. <strong>Voice:</strong> preview only; this page never places voice calls.
     </div>
-    {!demoMode && !smsSendEnabled && <div role="status" className="mb-5 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm leading-5 text-amber-900">
+    {!smsSendEnabled && <div role="status" className="mb-5 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm leading-5 text-amber-900">
       Outbound SMS is disabled. Set <code>PBIX_SMS_SEND_ENABLED=1</code> and restart PBIX Server to enable SMS only; this does not enable calls or dongle controls.
     </div>}
     <div className="grid gap-5 xl:grid-cols-2">
@@ -988,7 +1012,7 @@ function BroadcastPage({ demoMode, smsSendEnabled }: { demoMode: boolean; smsSen
           <ul className="space-y-1 text-xs text-slate-600">
             {deliveryResult.results.map(item => <li key={item.number}>
               <span className="font-semibold">{item.number}</span> — {item.status === 'submitted'
-                ? deliveryResult.simulated ? 'Simulated only; no SMS sent' : 'Queued by Asterisk; delivery not confirmed'
+                ? 'Queued by Asterisk; delivery not confirmed'
                 : item.status === 'cancelled' ? 'Cancelled before sending' : `Failed: ${item.error || 'Delivery status unknown'}`}
               {item.response && <span className="ml-1 text-slate-400">({item.response})</span>}
             </li>)}
@@ -1010,17 +1034,60 @@ function BroadcastPage({ demoMode, smsSendEnabled }: { demoMode: boolean; smsSen
 
 function DonglePage({ liveActionsEnabled }: { liveActionsEnabled: boolean }) {
   const [status, setStatus] = useState('');
+  const [extensions, setExtensions] = useState<Extension[]>([]);
+  const [selectedExtension, setSelectedExtension] = useState('');
+  const [dialNumber, setDialNumber] = useState('');
+  const [calling, setCalling] = useState(false);
   const [ussd, setUssd] = useState('*124#');
   const [rxgain, setRxgain] = useState('0');
   const [txgain, setTxgain] = useState('0');
   const [output, setOutput] = useState('');
   const [error, setError] = useState('');
-  const refresh = useCallback(async () => { try { const result = await api<{ status: string }>('/api/dongle'); setStatus(result.status); setError(''); } catch (e) { setError(e instanceof Error ? e.message : 'Could not read dongle status'); } }, []);
+  const refresh = useCallback(async () => {
+    try {
+      const [result, pjsipExtensions] = await Promise.all([
+        api<{ status: string }>('/api/dongle'),
+        api<Extension[]>('/api/extensions'),
+      ]);
+      setStatus(result.status);
+      setExtensions(pjsipExtensions);
+      setSelectedExtension(current => pjsipExtensions.some(extension => extension.number === current && extension.registration === 'Avail')
+        ? current
+        : pjsipExtensions.find(extension => extension.registration === 'Avail')?.number || '');
+      setError('');
+    } catch (e) { setError(e instanceof Error ? e.message : 'Could not read dongle status'); }
+  }, []);
   useEffect(() => { void refresh(); }, [refresh]);
+  const registeredExtensions = extensions.filter(extension => extension.registration === 'Avail');
   async function action(action: string, value = '', confirmed = false) {
+    if (action === 'ussd' && !window.confirm(`Run USSD code ${value}? The operator may charge for a package or service you select.`)) return;
     setError(''); setOutput('');
     try { const result = await api<{ result: string }>('/api/dongle/action', json('POST', { action, value, confirmed })); setOutput(result.result || 'Command completed.'); await refresh(); }
     catch (e) { setError(e instanceof Error ? e.message : 'Dongle command failed'); }
+  }
+  function pressDialKey(key: string) {
+    setDialNumber(current => {
+      if (key === '+') return current.startsWith('+') ? current : `+${current}`;
+      return current.length < 17 ? `${current}${key}` : current;
+    });
+  }
+  async function callThroughSim() {
+    if (!registeredExtensions.some(extension => extension.number === selectedExtension) || !/^\+?[0-9]{7,16}$/.test(dialNumber)) return;
+    const extensionName = extensions.find(extension => extension.number === selectedExtension)?.display_name || selectedExtension;
+    if (!window.confirm(`Call ${dialNumber} through SIM dongle0? Asterisk will ring ${extensionName} first; answer that PJSIP phone to connect. Call charges may apply.`)) return;
+    setError(''); setOutput(''); setCalling(true);
+    try {
+      const result = await api<{ message: string }>('/api/dongle/call', json('POST', {
+        extension: selectedExtension,
+        number: dialNumber,
+        confirmed: true,
+      }));
+      setOutput(`${result.message}. Answer ${extensionName} to start the SIM call; the dashboard is not the audio endpoint.`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not start SIM call');
+    } finally {
+      setCalling(false);
+    }
   }
   return <>
     <PageTitle eyebrow="GSM hardware" title="Dongle diagnostics" detail="Monitor dongle0 state and run explicit, bounded device actions." action={<button className="btn" onClick={() => void refresh()}><RefreshCw size={14} /> Refresh</button>} />
@@ -1032,9 +1099,28 @@ function DonglePage({ liveActionsEnabled }: { liveActionsEnabled: boolean }) {
         <div className="border-t border-slate-100 p-5"><button className="btn btn-danger disabled:cursor-not-allowed disabled:opacity-50" disabled={!liveActionsEnabled} title={liveActionsEnabled ? 'Reset dongle0' : 'Disabled in read-only mode'} onClick={() => { if (window.confirm('Reset dongle0? Active calls or SMS may be interrupted.')) void action('reset', '', true); }}><RefreshCw size={14} /> Reset dongle0</button></div>
       </Card>
       <div className="space-y-5">
-        <Card><CardHeading title="USSD request" detail="Run a SIM service code and inspect the modem reply." />
+        <Card><CardHeading title="SIM dial pad" detail="Place an outbound call through dongle0 using a PJSIP phone." />
+          <div className="space-y-4 p-5">
+            {!liveActionsEnabled && <p role="status" className="rounded-lg border border-blue-200 bg-blue-50 p-3 text-xs leading-5 text-blue-900">Calling is disabled. Set PBIX_LIVE_ACTIONS_ENABLED=1 after reviewing the AMI originate permissions and outbound call policy.</p>}
+            <label className="block text-xs font-semibold text-slate-600">PJSIP phone to ring first
+              <select className="field mt-1.5" value={selectedExtension} onChange={event => setSelectedExtension(event.target.value)} disabled={!registeredExtensions.length}>
+                {!registeredExtensions.length && <option value="">No registered PJSIP phones</option>}
+                {registeredExtensions.map(extension => <option key={extension.number} value={extension.number}>{extension.number} · {extension.display_name}</option>)}
+              </select>
+            </label>
+            <label className="block text-xs font-semibold text-slate-600">Destination phone number
+              <input className="field mt-1.5 font-mono text-lg" type="tel" inputMode="tel" value={dialNumber} onChange={event => setDialNumber(event.target.value)} placeholder="+8801XXXXXXXXX" maxLength={17} />
+            </label>
+            <div className="grid grid-cols-3 gap-2">{['1', '2', '3', '4', '5', '6', '7', '8', '9', '+', '0'].map(key => <button key={key} type="button" className="btn justify-center py-3 text-base" onClick={() => pressDialKey(key)}>{key}</button>)}
+              <button type="button" aria-label="Delete last digit" className="btn justify-center py-3" onClick={() => setDialNumber(current => current.slice(0, -1))}><Delete size={18} /></button>
+            </div>
+            <button type="button" className="btn btn-primary w-full justify-center disabled:cursor-not-allowed disabled:opacity-50" disabled={!liveActionsEnabled || !registeredExtensions.some(extension => extension.number === selectedExtension) || !/^\+?[0-9]{7,16}$/.test(dialNumber) || calling} onClick={() => void callThroughSim()}><Phone size={15} />{calling ? 'Starting call…' : 'Call through SIM'}</button>
+            <p className="text-[11px] leading-5 text-slate-400">Asterisk first rings the selected registered PJSIP phone. After you answer, it dials the destination through the SIM and bridges the audio to that phone. Call charges may apply.</p>
+          </div>
+        </Card>
+        <Card><CardHeading title="USSD request" detail="Run an operator service code and inspect the modem reply." />
           <div className="flex gap-2 p-5"><input className="field min-w-0 flex-1 font-mono" value={ussd} onChange={e => setUssd(e.target.value)} /><button className="btn btn-primary shrink-0 disabled:cursor-not-allowed disabled:opacity-50" disabled={!liveActionsEnabled} title={liveActionsEnabled ? 'Run USSD request' : 'Disabled in read-only mode'} onClick={() => void action('ussd', ussd)}>Run USSD</button></div>
-          <div className="px-5 pb-5 text-[11px] text-slate-400">Examples: *124# balance · *511# own number</div>
+          <div className="px-5 pb-5 text-[11px] leading-5 text-slate-400">Examples: *124# balance · *511# own number. Package codes and multi-step menus depend on the SIM operator; confirm the code with your operator before running it.</div>
         </Card>
         <Card><CardHeading title="Audio gain" detail="Changes runtime values only; dongle.conf is never written." />
           <div className="space-y-5 p-5">{(['rxgain', 'txgain'] as const).map((field) => {
@@ -1146,8 +1232,8 @@ function CallsPage({ go, liveActionsEnabled }: { go: (page: PageId) => void; liv
   useEffect(() => { void refreshRecordings(); }, [refreshRecordings]);
   async function callAction(path: string, channel: string) {
     try {
-      const result = await api<{ simulated?: boolean; message?: string }>(path, json('POST', { channel }));
-      setNotice(result.message || (result.simulated ? 'Action simulated; no Asterisk command was sent.' : 'Action completed.'));
+      await api(path, json('POST', { channel }));
+      setNotice('Action completed.');
       await refresh();
     }
     catch (e) { setError(e instanceof Error ? e.message : 'Call action failed'); }
@@ -1170,10 +1256,9 @@ function CallsPage({ go, liveActionsEnabled }: { go: (page: PageId) => void; liv
     <Card className="mt-5">
       <CardHeading title="Call recordings" detail="Audio files stored in the configured Asterisk monitor directory." action={<div className="flex flex-wrap items-center gap-2"><div className="flex items-center gap-2"><Search size={14} className="text-slate-400" /><input className="field w-48 py-2" value={recordingQuery} onChange={e => setRecordingQuery(e.target.value)} placeholder="Caller, callee, or filename" /></div><button className="btn" onClick={() => void refreshRecordings()}><RefreshCw size={14} /> Refresh</button></div>} />
       {recordingError && <div className="p-5 pb-0"><Alert text={`${recordingError}. Check the server's recordings directory and permissions.`} /></div>}
-      {recordings.some(item => item.simulated) && <div role="status" className="mx-5 mt-4 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">Simulated demo metadata and silent sample audio only; no real recordings are read.</div>}
       <div className="table-wrap"><table><thead><tr><th>Filename</th><th>Caller</th><th>Callee</th><th>Date / time</th><th>Size</th><th>Playback / download</th></tr></thead><tbody>
         {recordings.filter(item => `${item.filename} ${item.caller ?? ''} ${item.callee ?? ''}`.toLowerCase().includes(recordingQuery.toLowerCase())).map(item => <tr key={item.id}>
-          <td className="max-w-64 break-all font-mono text-xs">{item.filename}{item.simulated && <span className="ml-2 pill bg-amber-50 text-amber-800">Simulated</span>}</td><td>{item.caller || '—'}</td><td>{item.callee || '—'}</td>
+          <td className="max-w-64 break-all font-mono text-xs">{item.filename}</td><td>{item.caller || '—'}</td><td>{item.callee || '—'}</td>
           <td>{new Date(item.timestamp || item.modified_at).toLocaleString()}</td><td>{(item.size_bytes / 1024).toFixed(1)} KB</td>
           <td><div className="flex min-w-64 items-center gap-3"><audio controls preload="none" src={`/api/recordings/stream?file=${encodeURIComponent(item.path)}`} /><a className="text-xs font-semibold text-primary hover:underline" href={`/api/recordings/stream?file=${encodeURIComponent(item.path)}`} download={item.filename}><ArrowDownToLine size={13} className="mr-1 inline" />Download</a></div></td>
         </tr>)}
@@ -1191,8 +1276,8 @@ function BackupsPage({ configWritesEnabled }: { configWritesEnabled: boolean }) 
   async function restore(name: string) {
     if (!window.confirm(`Restore ${name}? A new backup will be created before writing.`)) return;
     try {
-      const result = await api<{ simulated?: boolean; message?: string }>(`/api/backups/${encodeURIComponent(name)}/restore`, json('POST'));
-      setNotice(result.message || (result.simulated ? 'Demo restore simulated; no file changed.' : `Restored ${name}.`));
+      await api(`/api/backups/${encodeURIComponent(name)}/restore`, json('POST'));
+      setNotice(`Restored ${name}.`);
       await refresh();
     }
     catch (e) { setError(e instanceof Error ? e.message : 'Restore failed'); }
@@ -1218,25 +1303,25 @@ function Success({ text }: { text: string }) {
 
 export default function App() {
   const [authenticated, setAuthenticated] = useState<boolean | null>(null);
-  const [demoMode, setDemoMode] = useState(false);
   const [liveActionsEnabled, setLiveActionsEnabled] = useState(false);
   const [smsSendEnabled, setSmsSendEnabled] = useState(false);
   const [configWritesEnabled, setConfigWritesEnabled] = useState(false);
   const [endpointCreateEnabled, setEndpointCreateEnabled] = useState(false);
+  const [reloadEnabled, setReloadEnabled] = useState(false);
   const [page, setPage] = useState<PageId>('overview');
   const [mobileMenu, setMobileMenu] = useState(false);
-  useEffect(() => { void api<{ authenticated: boolean; demo_mode: boolean; live_actions_enabled: boolean; sms_send_enabled: boolean; config_writes_enabled: boolean; endpoint_creation_enabled: boolean }>('/api/session').then(s => { setAuthenticated(s.authenticated); setDemoMode(s.demo_mode); setLiveActionsEnabled(s.live_actions_enabled); setSmsSendEnabled(s.sms_send_enabled); setConfigWritesEnabled(s.config_writes_enabled); setEndpointCreateEnabled(s.endpoint_creation_enabled); }).catch(() => setAuthenticated(false)); }, []);
+  useEffect(() => { void api<{ authenticated: boolean; live_actions_enabled: boolean; sms_send_enabled: boolean; config_writes_enabled: boolean; endpoint_creation_enabled: boolean; reload_enabled: boolean }>('/api/session').then(s => { setAuthenticated(s.authenticated); setLiveActionsEnabled(s.live_actions_enabled); setSmsSendEnabled(s.sms_send_enabled); setConfigWritesEnabled(s.config_writes_enabled); setEndpointCreateEnabled(s.endpoint_creation_enabled); setReloadEnabled(s.reload_enabled); }).catch(() => setAuthenticated(false)); }, []);
   async function logout() { await api('/api/logout', json('POST')); setAuthenticated(false); }
   if (authenticated === null) return <div className="grid min-h-screen place-items-center text-sm text-muted">Loading PBIX Server…</div>;
-  if (!authenticated) return <Login demoMode={demoMode} onLogin={() => setAuthenticated(true)} />;
+  if (!authenticated) return <Login onLogin={() => setAuthenticated(true)} />;
   const active = navigation.find(item => item.id === page);
   const pages: Record<PageId, React.ReactNode> = {
-    overview: <OverviewPage go={setPage} />,
-    users: <UsersPage demoMode={demoMode} liveActionsEnabled={liveActionsEnabled} configWritesEnabled={configWritesEnabled} endpointCreateEnabled={endpointCreateEnabled} />,
+    overview: <OverviewPage go={setPage} reloadEnabled={reloadEnabled} />,
+    users: <UsersPage liveActionsEnabled={liveActionsEnabled} configWritesEnabled={configWritesEnabled} endpointCreateEnabled={endpointCreateEnabled} />,
     routing: <RoutingPage configWritesEnabled={configWritesEnabled} />,
     network: <NetworkPage configWritesEnabled={configWritesEnabled} />,
-    sms: <SMSPage demoMode={demoMode} smsSendEnabled={smsSendEnabled} />,
-    broadcasts: <BroadcastPage demoMode={demoMode} smsSendEnabled={smsSendEnabled} />,
+    sms: <SMSPage smsSendEnabled={smsSendEnabled} />,
+    broadcasts: <BroadcastPage smsSendEnabled={smsSendEnabled} />,
     dongle: <DonglePage liveActionsEnabled={liveActionsEnabled} />,
     calls: <CallsPage go={setPage} liveActionsEnabled={liveActionsEnabled} />,
     analytics: <AnalyticsPage />,
@@ -1247,17 +1332,16 @@ export default function App() {
       <div className="mb-8 flex items-center gap-3 px-2"><div className="grid h-9 w-9 place-items-center rounded-xl bg-primary"><Radio size={19} /></div><div><div className="text-sm font-bold">PBIX Server</div><div className="text-[10px] text-slate-400">ASTERISK CONTROL PLANE</div></div><button className="ml-auto text-slate-400 lg:hidden" onClick={() => setMobileMenu(false)}><X size={18} /></button></div>
       {['Workspace', 'Configuration', 'Devices', 'System'].map(section => <div key={section} className="mb-5"><div className="mb-2 px-3 text-[9px] font-bold uppercase tracking-[.17em] text-slate-500">{section}</div>
         <nav className="space-y-1">{navigation.filter(item => item.section === section).map(item => { const Icon = item.icon; return <button key={item.id} className={`nav-item ${page === item.id ? 'active' : ''}`} onClick={() => { setPage(item.id); setMobileMenu(false); }}><Icon size={16} />{item.label}</button>; })}</nav></div>)}
-      <div className="mt-auto rounded-xl border border-white/10 bg-white/5 p-3"><div className="flex items-center gap-2 text-xs font-semibold"><span className="h-2 w-2 rounded-full bg-amber-400" />Safety mode enabled</div><p className="mt-1.5 text-[10px] leading-4 text-slate-400">Config writes are controlled by server settings.</p></div>
+      <div className="mt-auto rounded-xl border border-white/10 bg-white/5 p-3"><div className="flex items-center gap-2 text-xs font-semibold"><span className="h-2 w-2 rounded-full bg-emerald-400" />Production controls</div><p className="mt-1.5 text-[10px] leading-4 text-slate-400">PBX operations are controlled by server settings.</p></div>
       <footer className="mt-4 px-2 text-center text-[10px] text-slate-500">Developed by <span className="font-semibold text-slate-300">Md Omor Faruk</span></footer>
     </aside>
     {mobileMenu && <button aria-label="Close navigation" className="fixed inset-0 z-20 bg-slate-900/40 lg:hidden" onClick={() => setMobileMenu(false)} />}
     <div className="lg:pl-[248px]">
       <header className="sticky top-0 z-10 flex h-[68px] items-center justify-between border-b border-slate-200/80 bg-white/90 px-5 backdrop-blur md:px-8">
         <div className="flex items-center gap-3"><button className="rounded-lg p-2 text-slate-500 hover:bg-slate-100 lg:hidden" onClick={() => setMobileMenu(true)}><ChevronDown size={18} className="-rotate-90" /></button><div className="text-xs text-slate-400">PBIX / <span className="font-semibold text-ink">{active?.label}</span></div></div>
-        <div className="flex items-center gap-3">{demoMode ? <span className="pill bg-amber-100 text-amber-900">DEMO · No Asterisk changes</span> : <span className="hidden items-center gap-1.5 text-[11px] font-semibold text-emerald-700 sm:flex"><span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />Dashboard online</span>}<button title="Notifications" className="rounded-lg p-2 text-slate-400 hover:bg-slate-100"><Bell size={16} /></button><div className="h-7 w-px bg-slate-200" /><div className="grid h-8 w-8 place-items-center rounded-full bg-blue-50 text-xs font-bold text-primary">A</div><button onClick={() => void logout()} title="Sign out" className="rounded-lg p-2 text-slate-400 hover:bg-slate-100"><LogOut size={15} /></button></div>
+        <div className="flex items-center gap-3"><span className="hidden items-center gap-1.5 text-[11px] font-semibold text-emerald-700 sm:flex"><span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />Dashboard online</span><button title="Notifications" className="rounded-lg p-2 text-slate-400 hover:bg-slate-100"><Bell size={16} /></button><div className="h-7 w-px bg-slate-200" /><div className="grid h-8 w-8 place-items-center rounded-full bg-blue-50 text-xs font-bold text-primary">A</div><button onClick={() => void logout()} title="Sign out" className="rounded-lg p-2 text-slate-400 hover:bg-slate-100"><LogOut size={15} /></button></div>
       </header>
-      {demoMode && <div role="status" className="border-b border-amber-200 bg-amber-50 px-5 py-2 text-center text-xs font-semibold text-amber-900 md:px-8">DEMO MODE — sample data and simulated actions only; no AMI commands, external webhooks, or Asterisk configuration writes.</div>}
-      {!demoMode && !liveActionsEnabled && <div role="status" className="border-b border-blue-200 bg-blue-50 px-5 py-2 text-center text-xs font-semibold text-blue-900 md:px-8">PBX call and device actions are disabled. Outbound SMS has its own PBIX_SMS_SEND_ENABLED switch; configuration writes are controlled separately.</div>}
+      {!liveActionsEnabled && <div role="status" className="border-b border-blue-200 bg-blue-50 px-5 py-2 text-center text-xs font-semibold text-blue-900 md:px-8">PBX call and device actions are disabled. Outbound SMS and configuration writes are controlled separately.</div>}
       <main className="mx-auto max-w-[1500px] px-5 py-7 md:px-8">{pages[page]}</main>
     </div>
   </div>;

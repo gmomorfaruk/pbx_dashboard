@@ -22,7 +22,40 @@ class ConfigError(RuntimeError):
 
 EXTENSION_RE = re.compile(r"^[0-9]{2,8}$")
 NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+HOSTNAME_RE = re.compile(
+    r"(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+)
 CODECS = {"ulaw", "alaw", "opus"}
+
+
+def parse_custom_pjsip_endpoints(content: str) -> dict[str, str]:
+    endpoints: dict[str, str] = {}
+    section = ""
+    section_type = ""
+    caller_id = ""
+
+    def save_section() -> None:
+        if section_type == "endpoint" and EXTENSION_RE.fullmatch(section):
+            display_name = re.match(r"\s*(.*?)\s*<\d{2,8}>\s*$", caller_id)
+            endpoints[section] = display_name.group(1).strip('"') if display_name else f"PJSIP endpoint {section}"
+
+    for line in content.splitlines():
+        header = re.match(r"^\s*\[([^\]]+)\]", line)
+        if header:
+            save_section()
+            section = header.group(1).strip()
+            section_type = ""
+            caller_id = ""
+            continue
+        if not section or line.lstrip().startswith((";", "#")) or "=" not in line:
+            continue
+        key, value = (part.strip() for part in line.split("=", 1))
+        if key.casefold() == "type":
+            section_type = value.casefold()
+        elif key.casefold() == "callerid":
+            caller_id = value
+    save_section()
+    return endpoints
 
 
 class AsteriskConfig:
@@ -30,8 +63,6 @@ class AsteriskConfig:
         self.settings, self.db, self.security, self.ami = settings, db, security, ami
 
     def _require_write_enabled(self, *, endpoint_create: bool = False) -> None:
-        if self.settings.demo_mode:
-            raise ConfigError("Asterisk config writes are disabled in demo mode")
         if endpoint_create and not self.settings.endpoint_create_enabled:
             raise ConfigError("SIP endpoint creation is disabled; set PBIX_ENDPOINT_CREATE_ENABLED=1 after reviewing the target system")
         if not endpoint_create and not self.settings.config_write_enabled:
@@ -102,15 +133,17 @@ class AsteriskConfig:
             self._atomic_write(target, backup.read_text(encoding="utf-8"), endpoint_create=endpoint_create)
 
     async def _write_and_reload(
-        self, changes: list[tuple[Path, str]], command: str, *, endpoint_create: bool = False
+        self, changes: list[tuple[Path, str]], commands: str | list[str], *, endpoint_create: bool = False
     ) -> None:
+        reload_commands = [commands] if isinstance(commands, str) else commands
         backups: list[tuple[Path, Path]] = []
         try:
             for path, content in changes:
                 backups.append((path, self._atomic_write(path, content, endpoint_create=endpoint_create)))
-            output = await self.ami.command(command)
-            if re.search(r"\b(error|failed|unable|no such command)\b", output, re.IGNORECASE):
-                raise ConfigError(f"Asterisk reported a reload error: {output[:500]}")
+            for command in reload_commands:
+                output = await self.ami.command(command)
+                if re.search(r"\b(error|failed|unable|no such command)\b", output, re.IGNORECASE):
+                    raise ConfigError(f"Asterisk reported a reload error for '{command}': {output[:500]}")
         except Exception as exc:
             rollback_errors: list[str] = []
             for path, backup in reversed(backups):
@@ -119,30 +152,45 @@ class AsteriskConfig:
                 except Exception as rollback_error:
                     rollback_errors.append(str(rollback_error))
             if backups:
-                try:
-                    await self.ami.command(command)
-                except Exception as rollback_error:
-                    rollback_errors.append(str(rollback_error))
+                for command in reload_commands:
+                    try:
+                        await self.ami.command(command)
+                    except Exception as rollback_error:
+                        rollback_errors.append(str(rollback_error))
             if rollback_errors:
                 raise ConfigError(f"Apply failed ({exc}); rollback/reload also reported: {'; '.join(rollback_errors)}") from exc
             raise
 
-    async def apply_transport(self, public_ip: str | None, subnets: list[str], transport_name: str) -> str:
+    async def apply_transport(
+        self,
+        public_address: str | None,
+        subnets: list[str],
+        transport_name: str,
+        *,
+        ddns_hostname: str | None = None,
+    ) -> str:
         self._require_write_enabled()
         if not NAME_RE.fullmatch(transport_name):
             raise ConfigError("Transport name contains unsupported characters")
         try:
-            normalized_ip = str(ipaddress.ip_address(public_ip)) if public_ip else ""
+            if ddns_hostname is not None:
+                if not HOSTNAME_RE.fullmatch(ddns_hostname):
+                    raise ConfigError("Enter a valid DDNS hostname")
+                if public_address and public_address.strip() != ddns_hostname:
+                    raise ConfigError("The transport address must match the configured DDNS hostname")
+                normalized_ip = ddns_hostname
+            else:
+                normalized_ip = str(ipaddress.ip_address(public_address.strip())) if public_address else ""
             normalized_subnets = [str(ipaddress.ip_network(item, strict=False)) for item in subnets]
         except ValueError as exc:
-            raise ConfigError(f"Invalid IP address or local subnet: {exc}") from exc
+            raise ConfigError(f"Invalid public address or local subnet: {exc}") from exc
         if not normalized_ip and not normalized_subnets:
             raise ConfigError("Enter a public IP address and/or at least one local subnet")
         options = [
             f"[{transport_name}]",
             "type=transport",
             "protocol=udp",
-            "allow_reload=no",
+            "allow_reload=yes",
         ]
         if normalized_ip:
             options += [f"external_media_address={normalized_ip}", f"external_signaling_address={normalized_ip}"]
@@ -154,26 +202,23 @@ class AsteriskConfig:
         include_change = self._include_change("pjsip.conf", target.name)
         if include_change:
             changes.append(include_change)
-        await self._write_and_reload(changes, "pjsip reload")
-        return str(target)
-
-    async def apply_ddns(self, hostname: str, enabled: bool) -> str:
-        self._require_write_enabled()
-        if enabled and not re.fullmatch(r"(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", hostname):
-            raise ConfigError("Enter a valid DDNS hostname")
-        target = self.settings.asterisk_dir / "dnsmgr.conf"
-        previous = target.read_text(encoding="utf-8") if target.exists() else ""
-        lines = previous.splitlines()
-        if not any(line.strip().lower() == "[general]" for line in lines):
-            lines += ["", "[general]"]
-        general = next(i for i, line in enumerate(lines) if line.strip().lower() == "[general]")
-        end = next((i for i in range(general + 1, len(lines)) if lines[i].strip().startswith("[")), len(lines))
-        section = lines[general + 1:end]
-        section = [line for line in section if not re.match(r"(?i)^\s*(enable|refreshinterval)\s*=", line)]
-        lines[general + 1:end] = [f"enable={'yes' if enabled else 'no'}", "refreshinterval=60", *section]
-        content = "\n".join(lines).rstrip() + "\n"
-        self._validate_generated_config(content)
-        await self._write_and_reload([(target, content)], "dnsmgr reload")
+        reload_commands = ["pjsip reload"]
+        if ddns_hostname is not None:
+            ddns_target = self.settings.asterisk_dir / "dnsmgr.conf"
+            previous = ddns_target.read_text(encoding="utf-8") if ddns_target.exists() else ""
+            lines = previous.splitlines()
+            if not any(line.strip().lower() == "[general]" for line in lines):
+                lines += ["", "[general]"]
+            general = next(i for i, line in enumerate(lines) if line.strip().lower() == "[general]")
+            end = next((i for i in range(general + 1, len(lines)) if lines[i].strip().startswith("[")), len(lines))
+            section = lines[general + 1:end]
+            section = [line for line in section if not re.match(r"(?i)^\s*(enable|refreshinterval)\s*=", line)]
+            lines[general + 1:end] = ["enable=yes", "refreshinterval=60", *section]
+            ddns_content = "\n".join(lines).rstrip() + "\n"
+            self._validate_generated_config(ddns_content)
+            changes.append((ddns_target, ddns_content))
+            reload_commands = ["dnsmgr reload", "pjsip reload"]
+        await self._write_and_reload(changes, reload_commands)
         return str(target)
 
     async def sync_endpoints(self, *, endpoint_create: bool = False) -> str:
@@ -219,7 +264,8 @@ class AsteriskConfig:
                 f"password={secret}",
                 f"\n[{number}]",
                 "type=aor",
-                f"max_contacts={int(row['max_contacts'])}",
+                "max_contacts=1",
+                "remove_existing=yes",
                 f"qualify_frequency={int(row['qualify_frequency'])}",
             ])
         target = self.settings.asterisk_dir / "pjsip_users_custom.conf"
@@ -232,6 +278,44 @@ class AsteriskConfig:
         await self._write_and_reload(changes, "pjsip reload", endpoint_create=endpoint_create)
         return str(target)
 
+    async def sync_group_priorities(
+        self,
+        active_group_id: int | None = None,
+        removed_group_ids: tuple[int, ...] = (),
+    ) -> None:
+        for group_id in removed_group_ids:
+            await self.ami.action("DBDelTree", Family="groups", KeyTree=f"{group_id}/prio")
+        groups = self.db.rows("SELECT id FROM departments ORDER BY id")
+        for group in groups:
+            group_id = group["id"]
+            members = self.db.rows(
+                "SELECT number, priority, available FROM extensions WHERE department_id=? ORDER BY priority, number",
+                (group_id,),
+            )
+            if len(members) > 30:
+                raise ConfigError(f"Group {group_id} has more than 30 routable extensions")
+            await self.ami.action("DBDelTree", Family="groups", KeyTree=f"{group_id}/prio")
+            for priority, member in enumerate(members, start=1):
+                if not member["available"]:
+                    continue
+                await self.ami.action(
+                    "DBPut",
+                    Family="groups",
+                    Key=f"{group_id}/prio{priority}",
+                    Val=member["number"],
+                )
+        if active_group_id is None:
+            await self.ami.action("DBDel", Family="routing", Key="active_group")
+        else:
+            if not any(group["id"] == active_group_id for group in groups):
+                raise ConfigError("The active call-routing group does not exist")
+            await self.ami.action(
+                "DBPut",
+                Family="routing",
+                Key="active_group",
+                Val=str(active_group_id),
+            )
+
     async def sync_routes(self, routing: dict) -> str:
         self._require_write_enabled()
         steps = routing.get("steps", [])
@@ -243,8 +327,8 @@ class AsteriskConfig:
             "exten => s,1,NoOp(PBIX inbound GSM route)",
         ]
         mode = routing.get("mode", "sequential")
-        if mode not in {"sequential", "simultaneous"}:
-            raise ConfigError("Routing mode must be sequential or simultaneous")
+        if mode != "sequential":
+            raise ConfigError("Only strict sequential routing is supported")
         hours = routing.get("business_hours") or {}
         enabled = hours.get("enabled", False)
         if not isinstance(enabled, bool):
@@ -346,18 +430,35 @@ class AsteriskConfig:
     def _append_route(self, lines: list[str], steps: list[dict], fallback: str, mode: str) -> None:
         if not isinstance(steps, list) or len(steps) > 30:
             raise ConfigError("Each route must contain at most 30 routing steps")
+        route_number = len(lines)
         for step in steps:
             if not isinstance(step, dict):
                 raise ConfigError("Each routing step must be an object")
             timeout = step.get("timeout", 15)
             if not isinstance(timeout, int) or isinstance(timeout, bool) or timeout < 1 or timeout > 120:
                 raise ConfigError("Each routing timeout must be between 1 and 120 seconds")
-            endpoints = self._step_endpoints(step)
-            if not endpoints:
-                raise ConfigError("A routing step has no available users")
-            groups = [[endpoint] for endpoint in endpoints] if mode == "sequential" else [endpoints]
-            for group in groups:
-                lines.append(f" same => n,Dial({'&'.join('PJSIP/' + user for user in group)},{timeout})")
+            if step.get("type") == "department":
+                department_id = step.get("department_id")
+                if not isinstance(department_id, int) or isinstance(department_id, bool):
+                    raise ConfigError("Routing step contains an invalid department")
+                if not self.db.row("SELECT id FROM departments WHERE id=?", (department_id,)):
+                    raise ConfigError("Routing step references an unknown department")
+                for priority in range(1, 31):
+                    skip = f"pbix_group_{route_number}_{priority}_next"
+                    lines.extend([
+                        f" same => n,Set(PBIX_EXT=${{DB(groups/{department_id}/prio{priority})}})",
+                        f' same => n,GotoIf($["${{PBIX_EXT}}"=""]?{skip})',
+                        f' same => n,GotoIf($["${{DEVICE_STATE(PJSIP/${{PBIX_EXT}})}}"="UNAVAILABLE"]?{skip})',
+                        f' same => n,GotoIf($["${{PJSIP_DIAL_CONTACTS(${{PBIX_EXT}})}}"=""]?{skip})',
+                        f" same => n,Dial(PJSIP/${{PBIX_EXT}},{timeout})",
+                        f" same => n({skip}),NoOp(Next group priority)",
+                    ])
+            else:
+                endpoints = self._step_endpoints(step)
+                if not endpoints:
+                    continue
+                for endpoint in endpoints:
+                    lines.append(f" same => n,Dial(PJSIP/{endpoint},{timeout})")
         if fallback == "busy":
             lines.append(" same => n,Busy(5)")
         elif fallback == "voicemail":

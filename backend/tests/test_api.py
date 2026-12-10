@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import csv
 import os
 import tempfile
@@ -15,16 +16,15 @@ from fastapi.testclient import TestClient
 
 _test_directory = tempfile.TemporaryDirectory()
 os.environ.update({
-    "PBIX_DEMO_MODE": "1",
-    "PBIX_DEMO_DB_PATH": str(Path(_test_directory.name) / "demo.db"),
+    "PBIX_DB_PATH": str(Path(_test_directory.name) / "dashboard.db"),
     "PBIX_ADMIN_USERNAME": "admin",
     "PBIX_ADMIN_PASSWORD": "test-password",
     "PBIX_SESSION_SECRET": "test-session-secret",
     "PBIX_SECRET_KEY": Fernet.generate_key().decode(),
     "PBIX_HOOK_TOKEN": "test-hook",
-    "PBIX_CONFIG_WRITE_ENABLED": "0",
+    "PBIX_CONFIG_WRITE_ENABLED": "1",
     "PBIX_LIVE_ACTIONS_ENABLED": "0",
-    "PBIX_SMS_SEND_ENABLED": "1",
+    "PBIX_SMS_SEND_ENABLED": "0",
     "AMI_USERNAME": "",
     "AMI_PASSWORD": "",
 })
@@ -36,43 +36,52 @@ from pbix_server.main import app  # noqa: E402
 
 class ApiTests(unittest.TestCase):
     def setUp(self) -> None:
+        self.ami_command_patch = patch.object(
+            main_module.ami,
+            "command",
+            new_callable=AsyncMock,
+            side_effect=lambda command: "" if command in {"pjsip show endpoints", "pjsip show contacts"} else "success",
+        )
+        self.ami_action_patch = patch.object(
+            main_module.ami, "action", new_callable=AsyncMock, return_value={"Response": "Success"}
+        )
+        self.ami_command_patch.start()
+        self.ami_action_patch.start()
+        self.addCleanup(self.ami_command_patch.stop)
+        self.addCleanup(self.ami_action_patch.stop)
         self.client_context = TestClient(app)
         self.client = self.client_context.__enter__()
+        with main_module.database.connect() as db:
+            db.execute("DELETE FROM sms_campaign_recipients")
+            db.execute("DELETE FROM sms_campaigns")
+            db.execute("DELETE FROM messages")
+            db.execute("DELETE FROM extensions")
+            db.execute("DELETE FROM departments")
+            db.execute("DELETE FROM settings")
+            db.execute("DELETE FROM public_ip_history")
+            db.execute("DELETE FROM cdr")
+            db.execute("DELETE FROM cdr_csv_import_state")
+            db.execute("DELETE FROM api_keys")
+        main_module.database.initialize()
+        with main_module.database.connect() as db:
+            db.execute(
+                """INSERT INTO extensions(number, display_name, managed, created_at)
+                   VALUES('101', 'Imported test endpoint', 0, ?)""",
+                (main_module.utc_now(),),
+            )
 
     def tearDown(self) -> None:
         self.client_context.__exit__(None, None, None)
 
-    def test_authentication_and_imported_placeholders(self) -> None:
+    def test_authentication_and_live_extension_list(self) -> None:
         self.assertEqual(self.client.get("/api/extensions").status_code, 401)
         response = self.client.post("/api/login", json={"username": "admin", "password": "test-password"})
         self.assertEqual(response.status_code, 200)
         session = self.client.get("/api/session").json()
         self.assertTrue(session["authenticated"])
-        self.assertTrue(session["demo_mode"])
         extensions = self.client.get("/api/extensions")
         self.assertEqual(extensions.status_code, 200)
-        self.assertEqual([item["number"] for item in extensions.json()], ["101", "103", "104", "105", "106"])
-        self.assertTrue(all(item["managed"] == 0 for item in extensions.json()))
-
-    def test_recordings_are_admin_only_and_demo_metadata_is_simulated(self) -> None:
-        self.assertEqual(self.client.get("/api/recordings").status_code, 401)
-        self.assertEqual(
-            self.client.get("/api/recordings/stream", params={"file": "call-sample.wav"}).status_code,
-            401,
-        )
-
-        self.client.post("/api/login", json={"username": "admin", "password": "test-password"})
-        response = self.client.get("/api/recordings")
-        self.assertEqual(response.status_code, 200)
-        self.assertTrue(response.json())
-        self.assertTrue(all(item["simulated"] for item in response.json()))
-        self.assertEqual(response.json()[0]["caller"], "880171234567")
-        sample_audio = self.client.get(
-            "/api/recordings/stream",
-            params={"file": response.json()[0]["path"]},
-        )
-        self.assertEqual(sample_audio.status_code, 200)
-        self.assertEqual(sample_audio.headers["content-type"], "audio/wav")
+        self.assertEqual(extensions.json(), [])
 
     def test_live_recordings_list_and_stream_reject_path_traversal(self) -> None:
         self.client.post("/api/login", json={"username": "admin", "password": "test-password"})
@@ -83,7 +92,7 @@ class ApiTests(unittest.TestCase):
             filename = "call-20261205-101530-880171234567-101-1764913530.1.wav"
             recording = nested / filename
             recording.write_bytes(b"RIFFsample")
-            with patch.object(main_module, "settings", replace(main_module.settings, demo_mode=False)):
+            with patch.object(main_module, "settings", replace(main_module.settings)):
                 with patch.object(main_module, "_recordings_root", return_value=root):
                     listed = self.client.get("/api/recordings")
                     streamed = self.client.get(
@@ -113,18 +122,27 @@ class ApiTests(unittest.TestCase):
             if command == "pjsip show endpoints":
                 return f"Endpoint: {endpoint_number}/{endpoint_number} Unavailable 0 of inf\nEndpoint: provider/provider"
             if command == "pjsip show contacts":
-                return f"Contact: {endpoint_number}/sip:{endpoint_number}@192.0.2.20:5060 Avail"
+                return f"Contact: {endpoint_number}/sip:{endpoint_number}@192.0.2.20:5060 Avail 23.45"
             raise AssertionError(f"Unexpected AMI command: {command}")
 
-        with patch.object(main_module, "settings", replace(main_module.settings, demo_mode=False)):
-            with patch.object(main_module.ami, "command", new_callable=AsyncMock, side_effect=command) as ami_command:
-                response = self.client.get("/api/extensions")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            pjsip_custom = Path(temp_dir) / "pjsip_custom.conf"
+            pjsip_custom.write_text(
+                f"[{endpoint_number}]\ntype=endpoint\ncallerid=\"Billing desk\" <{endpoint_number}>\n"
+                "[98765433]\ntype=endpoint\n"
+            )
+            settings = replace(main_module.settings, pjsip_custom_path=pjsip_custom)
+            with patch.object(main_module, "settings", settings):
+                with patch.object(main_module.ami, "command", new_callable=AsyncMock, side_effect=command) as ami_command:
+                    response = self.client.get("/api/extensions")
 
         self.assertEqual(response.status_code, 200)
         discovered = next(item for item in response.json() if item["number"] == endpoint_number)
-        self.assertEqual(discovered["display_name"], f"PJSIP endpoint {endpoint_number}")
+        self.assertEqual(discovered["display_name"], "Billing desk")
         self.assertTrue(discovered["discovered"])
         self.assertEqual(discovered["registration"], "Avail")
+        self.assertEqual(discovered["rtt"], "23.45")
+        self.assertIn("98765433", {item["number"] for item in response.json()})
         self.assertEqual(discovered["managed"], 0)
         self.assertFalse(any(item["number"] == "provider" for item in response.json()))
         self.assertIsNone(main_module.database.row("SELECT number FROM extensions WHERE number=?", (endpoint_number,)))
@@ -138,7 +156,6 @@ class ApiTests(unittest.TestCase):
             (config_dir / "pjsip.conf").write_text("[global]\ntype=global\n")
             settings = replace(
                 main_module.settings,
-                demo_mode=False,
                 config_write_enabled=False,
                 endpoint_create_enabled=True,
                 asterisk_dir=config_dir,
@@ -157,33 +174,26 @@ class ApiTests(unittest.TestCase):
         with main_module.database.connect() as db:
             db.execute("DELETE FROM extensions WHERE number=?", (endpoint_number,))
 
-    def test_group_assignment_for_imported_endpoint_is_local_without_config_writes(self) -> None:
+    def test_group_assignment_updates_astdb_and_requires_config_writes(self) -> None:
         self.client.post("/api/login", json={"username": "admin", "password": "test-password"})
         department = self.client.post("/api/departments", json={"name": "Read only team"}).json()
-        settings = replace(
-            main_module.settings,
-            demo_mode=False,
-            config_write_enabled=False,
-            live_actions_enabled=False,
-        )
-        with patch.object(main_module, "settings", settings):
-            with patch.object(main_module.asterisk, "sync_endpoints", new_callable=AsyncMock) as sync_endpoints:
-                response = self.client.put(
-                    "/api/extensions/101/department",
-                    json={"department_id": department["id"]},
-                )
-
+        with patch.object(main_module.ami, "action", new_callable=AsyncMock) as ami_action:
+            response = self.client.put(
+                "/api/extensions/101/department",
+                json={"department_id": department["id"]},
+            )
         self.assertEqual(response.status_code, 200)
-        self.assertTrue(response.json()["local_only"])
-        self.assertFalse(response.json()["simulated"])
+        self.assertFalse(response.json()["local_only"])
         row = main_module.database.row(
             "SELECT department_id, managed FROM extensions WHERE number='101'"
         )
         self.assertEqual(row, {"department_id": department["id"], "managed": 0})
-        sync_endpoints.assert_not_awaited()
-        with main_module.database.connect() as db:
-            db.execute("UPDATE extensions SET department_id=NULL WHERE number='101'")
-            db.execute("DELETE FROM departments WHERE id=?", (department["id"],))
+        ami_action.assert_any_await(
+            "DBPut",
+            Family="groups",
+            Key=f"{department['id']}/prio1",
+            Val="101",
+        )
 
     def test_group_assignment_can_import_a_discovered_endpoint_without_managing_it(self) -> None:
         self.client.post("/api/login", json={"username": "admin", "password": "test-password"})
@@ -194,8 +204,7 @@ class ApiTests(unittest.TestCase):
         ))
         settings = replace(
             main_module.settings,
-            demo_mode=False,
-            config_write_enabled=False,
+            config_write_enabled=True,
         )
         with patch.object(main_module, "settings", settings):
             with patch.object(
@@ -222,9 +231,58 @@ class ApiTests(unittest.TestCase):
             db.execute("DELETE FROM extensions WHERE number=?", (endpoint_number,))
             db.execute("DELETE FROM departments WHERE id=?", (department["id"],))
 
+    def test_group_priority_reorder_synchronizes_astdb_slots_and_active_group(self) -> None:
+        self.client.post("/api/login", json={"username": "admin", "password": "test-password"})
+        department = self.client.post("/api/departments", json={"name": "Priority team"}).json()
+        with main_module.database.connect() as db:
+            db.execute(
+                "UPDATE extensions SET department_id=?, priority=1 WHERE number='101'",
+                (department["id"],),
+            )
+            db.execute(
+                """INSERT INTO extensions(number, display_name, department_id, priority, managed, created_at)
+                   VALUES('102', 'Second endpoint', ?, 2, 0, ?)""",
+                (department["id"], main_module.utc_now()),
+            )
+        main_module.database.save_setting("routing", {
+            "mode": "sequential",
+            "steps": [{"type": "department", "department_id": department["id"], "timeout": 15}],
+        })
+        with patch.object(main_module.ami, "action", new_callable=AsyncMock) as ami_action:
+            response = self.client.put(
+                f"/api/departments/{department['id']}/priorities",
+                json={"extensions": ["102", "101"]},
+            )
+        self.assertEqual(response.status_code, 200)
+        ami_action.assert_any_await(
+            "DBPut",
+            Family="groups",
+            Key=f"{department['id']}/prio1",
+            Val="102",
+        )
+        ami_action.assert_any_await(
+            "DBPut",
+            Family="groups",
+            Key=f"{department['id']}/prio2",
+            Val="101",
+        )
+        ami_action.assert_any_await(
+            "DBPut",
+            Family="routing",
+            Key="active_group",
+            Val=str(department["id"]),
+        )
+        self.assertEqual(
+            [row["number"] for row in main_module.database.rows(
+                "SELECT number FROM extensions WHERE department_id=? ORDER BY priority",
+                (department["id"],),
+            )],
+            ["102", "101"],
+        )
+
     def test_live_update_rejects_unmanaged_imported_extension(self) -> None:
         self.client.post("/api/login", json={"username": "admin", "password": "test-password"})
-        settings = replace(main_module.settings, demo_mode=False, config_write_enabled=True)
+        settings = replace(main_module.settings, config_write_enabled=True)
         with patch.object(main_module, "settings", settings):
             with patch.object(main_module.asterisk, "sync_endpoints", new_callable=AsyncMock) as sync_endpoints:
                 response = self.client.put(
@@ -238,7 +296,7 @@ class ApiTests(unittest.TestCase):
 
     def test_live_delete_removes_unmanaged_import_only_from_dashboard(self) -> None:
         self.client.post("/api/login", json={"username": "admin", "password": "test-password"})
-        settings = replace(main_module.settings, demo_mode=False, config_write_enabled=False)
+        settings = replace(main_module.settings, config_write_enabled=False)
         with patch.object(main_module, "settings", settings):
             with patch.object(main_module.asterisk, "sync_endpoints", new_callable=AsyncMock) as sync_endpoints:
                 response = self.client.delete("/api/extensions/101")
@@ -248,37 +306,46 @@ class ApiTests(unittest.TestCase):
         self.assertIsNone(main_module.database.row("SELECT number FROM extensions WHERE number='101'"))
         sync_endpoints.assert_not_awaited()
 
-    def test_demo_extension_update_saves_priority_without_applying_to_pbx(self) -> None:
+    def test_live_extension_create_update_delete(self) -> None:
         self.client.post("/api/login", json={"username": "admin", "password": "test-password"})
         number = "98765430"
-        created = self.client.post("/api/extensions", json={"number": number, "display_name": "Test desk"})
-        self.assertEqual(created.status_code, 200)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_dir = Path(temp_dir)
+            (config_dir / "pjsip.conf").write_text("[global]\ntype=global\n")
+            settings = replace(
+                main_module.settings,
+                config_write_enabled=True,
+                endpoint_create_enabled=True,
+                asterisk_dir=config_dir,
+                pjsip_custom_path=config_dir / "pjsip_custom.conf",
+                backup_dir=config_dir / "backups",
+            )
+            with patch.object(main_module, "settings", settings):
+                with patch.object(
+                    main_module.asterisk, "sync_endpoints", new_callable=AsyncMock, return_value="managed.conf"
+                ) as sync_endpoints:
+                    created = self.client.post(
+                        "/api/extensions",
+                        json={"number": number, "display_name": "Test desk"},
+                    )
+                    self.assertEqual(created.status_code, 200)
+                    self.assertTrue(created.json()["password"])
+                    updated = self.client.put(
+                        f"/api/extensions/{number}",
+                        json={
+                            "number": number,
+                            "display_name": "Billing desk",
+                            "priority": 4,
+                            "allow_outbound": True,
+                            "available": False,
+                        },
+                    )
+                    deleted = self.client.delete(f"/api/extensions/{number}")
 
-        updated = self.client.put(
-            f"/api/extensions/{number}",
-            json={
-                "number": number,
-                "display_name": "Billing desk",
-                "priority": 4,
-                "allow_outbound": True,
-                "available": False,
-            },
-        )
         self.assertEqual(updated.status_code, 200)
-        self.assertTrue(updated.json()["simulated"])
-        row = main_module.database.row(
-            "SELECT display_name, priority, allow_outbound, available FROM extensions WHERE number=?",
-            (number,),
-        )
-        self.assertEqual(row, {
-            "display_name": "Billing desk",
-            "priority": 4,
-            "allow_outbound": 1,
-            "available": 0,
-        })
-        deleted = self.client.delete(f"/api/extensions/{number}")
         self.assertEqual(deleted.status_code, 200)
-        self.assertTrue(deleted.json()["simulated"])
+        self.assertIsNone(main_module.database.row("SELECT number FROM extensions WHERE number=?", (number,)))
+        self.assertEqual(sync_endpoints.await_count, 3)
 
     def test_broadcast_preview_validates_without_sending_or_originating(self) -> None:
         self.client.post("/api/login", json={"username": "admin", "password": "test-password"})
@@ -317,39 +384,35 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["recipient_count"], 31)
 
-    def test_demo_mode_never_calls_ami_and_blocks_configuration_apply(self) -> None:
+    def test_reload_is_authenticated_and_uses_only_allowlisted_commands(self) -> None:
+        self.assertEqual(self.client.post("/api/pbx/reload").status_code, 401)
+        self.client.post("/api/login", json={"username": "admin", "password": "test-password"})
+        with patch.object(main_module, "settings", replace(main_module.settings, reload_enabled=True)):
+            with patch.object(main_module.ami, "command", new_callable=AsyncMock, return_value="success") as command:
+                response = self.client.post("/api/pbx/reload")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [call.args[0] for call in command.await_args_list],
+            ["dialplan reload", "module reload res_pjsip.so", "dongle reload now"],
+        )
+        self.assertTrue(response.json()["success"])
+
+    def test_reload_is_disabled_by_default_and_stops_on_command_failure(self) -> None:
         self.client.post("/api/login", json={"username": "admin", "password": "test-password"})
         with patch.object(main_module.ami, "command", new_callable=AsyncMock) as command:
-            overview = self.client.get("/api/overview")
-            self.assertEqual(overview.status_code, 200)
-            self.assertEqual(overview.json()["mode"], "demo")
-            self.assertTrue(overview.json()["channels"])
-            command.assert_not_awaited()
-
-        created = self.client.post("/api/extensions", json={"number": "107", "display_name": "Desk"})
-        self.assertEqual(created.status_code, 200)
-        self.assertTrue(created.json()["simulated"])
-        self.assertIsNone(created.json().get("password"))
-
-        with patch.object(main_module, "settings", type(main_module.settings)(**{
-            **main_module.settings.__dict__, "config_write_enabled": True,
-        })):
-            blocked = self.client.put(
-                "/api/network",
-                json={"mode": "static", "public_ip": "203.0.113.12", "local_subnets": [], "apply": True},
-            )
-        self.assertEqual(blocked.status_code, 409)
-
-        action = self.client.post("/api/dongle/action", json={"action": "reset", "confirmed": True})
-        self.assertEqual(action.status_code, 200)
-        self.assertTrue(action.json()["simulated"])
-        self.assertIn("no command was sent", action.json()["result"])
-
-        analytics = self.client.get("/api/cdr/analytics?days=30")
-        self.assertEqual(analytics.status_code, 200)
-        self.assertGreater(analytics.json()["total_calls"], 0)
-        self.assertEqual(len(analytics.json()["hourly"]), 24)
-        self.assertEqual(len(analytics.json()["weekday_hour"]), 7)
+            disabled = self.client.post("/api/pbx/reload")
+        self.assertEqual(disabled.status_code, 409)
+        command.assert_not_awaited()
+        with patch.object(main_module, "settings", replace(main_module.settings, reload_enabled=True)):
+            with patch.object(
+                main_module.ami,
+                "command",
+                new_callable=AsyncMock,
+                side_effect=main_module.AMIError("AMI unavailable"),
+            ) as command:
+                failed = self.client.post("/api/pbx/reload")
+        self.assertEqual(failed.status_code, 503)
+        self.assertEqual(command.await_count, 1)
 
     def test_live_cdr_csv_is_imported_and_missing_file_is_reported(self) -> None:
         self.client.post("/api/login", json={"username": "admin", "password": "test-password"})
@@ -360,7 +423,6 @@ class ApiTests(unittest.TestCase):
             isolated_database.initialize()
             live_settings = replace(
                 main_module.settings,
-                demo_mode=False,
                 cdr_csv_path=csv_path,
                 cdr_csv_timezone="utc",
             )
@@ -393,7 +455,35 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(second.json()["total_calls"], 1)
         self.assertEqual(appended.json()["total_calls"], 2)
 
-    def test_hook_auth_and_demo_sms_not_sent(self) -> None:
+    def test_network_settings_use_environment_defaults_then_allow_dashboard_clearing(self) -> None:
+        self.client.post("/api/login", json={"username": "admin", "password": "test-password"})
+        settings = replace(
+            main_module.settings,
+            public_ip="198.51.100.8",
+            private_ip="192.0.2.8",
+            vpn_ip="203.0.113.8",
+            local_subnets=["192.0.2.0/24"],
+        )
+        with patch.object(main_module, "settings", settings):
+            defaults = self.client.get("/api/network").json()
+            saved = self.client.put("/api/network", json={
+                "mode": "static",
+                "public_ip": "",
+                "private_ip": "",
+                "vpn_ip": "",
+                "local_subnets": [],
+                "apply": False,
+            })
+            cleared = self.client.get("/api/network").json()
+        self.assertEqual(defaults["public_ip"], "198.51.100.8")
+        self.assertEqual(defaults["private_ip"], "192.0.2.8")
+        self.assertEqual(defaults["vpn_ip"], "203.0.113.8")
+        self.assertEqual(defaults["local_subnets"], ["192.0.2.0/24"])
+        self.assertEqual(saved.status_code, 200)
+        self.assertEqual(cleared["public_ip"], "")
+        self.assertEqual(cleared["local_subnets"], [])
+
+    def test_hook_auth_and_live_sms_reply(self) -> None:
         self.client.post("/api/login", json={"username": "admin", "password": "test-password"})
         unauthorized_hook = self.client.post("/api/hooks/incoming-sms", json={"from": "880123456789", "sms_base64": "SGk="})
         self.assertEqual(unauthorized_hook.status_code, 401)
@@ -407,19 +497,122 @@ class ApiTests(unittest.TestCase):
             http_client.assert_not_called()
         self.assertEqual(accepted_hook.status_code, 200)
         self.assertEqual(accepted_hook.json()["received"], True)
-        reply = self.client.post(
-            "/api/messages/880123456789/reply",
-            json={"to": "880123456789", "message": "Test reply", "source": "dashboard"},
-        )
+        with patch.object(main_module, "settings", replace(main_module.settings, sms_send_enabled=True)):
+            with patch.object(
+                main_module.ami, "command", new_callable=AsyncMock, return_value="[dongle0] SMS queued for send"
+            ):
+                reply = self.client.post(
+                    "/api/messages/880123456789/reply",
+                    json={"to": "880123456789", "message": "Test reply", "source": "dashboard"},
+                )
         self.assertEqual(reply.status_code, 200)
-        self.assertFalse(reply.json()["sent"])
-        self.assertTrue(reply.json()["simulated"])
+        self.assertTrue(reply.json()["sent"])
+
+    def test_incoming_sms_preserves_message_text_and_paginates_history(self) -> None:
+        self.client.post("/api/login", json={"username": "admin", "password": "test-password"})
+        original_message = "Hello, SIM!\nYour package is active: ৳ ৫০"
+        received = self.client.post(
+            "/api/hooks/incoming-sms",
+            headers={"X-Hook-Token": "test-hook"},
+            json={
+                "from": "880123456789",
+                "sms_base64": base64.b64encode(original_message.encode()).decode(),
+            },
+        )
+        self.assertEqual(received.status_code, 200)
+        main_module.insert_message("outbound", "880123456789", "Reply", "dashboard")
+
+        newest = self.client.get("/api/messages?limit=1&offset=0")
+        older = self.client.get("/api/messages?limit=1&offset=1")
+
+        self.assertEqual(newest.status_code, 200)
+        self.assertEqual(newest.json()[0]["message"], "Reply")
+        self.assertEqual(older.status_code, 200)
+        self.assertEqual(older.json()[0]["message"], original_message)
+        self.assertEqual(older.json()[0]["direction"], "inbound")
+
+    def test_sim_call_rings_pjsip_then_dials_through_chan_dongle(self) -> None:
+        self.client.post("/api/login", json={"username": "admin", "password": "test-password"})
+        with patch.object(main_module, "settings", replace(main_module.settings, live_actions_enabled=True)):
+            with patch.object(
+                main_module.ami,
+                "command",
+                new_callable=AsyncMock,
+                side_effect=[
+                    "Endpoint: 101/101 Unavailable 0 of inf",
+                    "Contact: 101/sip:101@192.0.2.10:5060 Avail 23.45",
+                ],
+            ) as ami_command:
+                with patch.object(
+                    main_module.ami,
+                    "action",
+                    new_callable=AsyncMock,
+                    return_value={"Response": "Success", "Message": "Originate successfully queued"},
+                ) as ami_action:
+                    response = self.client.post(
+                        "/api/dongle/call",
+                        json={"extension": "101", "number": "+880123456789", "confirmed": True},
+                    )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["queued"])
+        self.assertEqual(
+            [call.args[0] for call in ami_command.await_args_list],
+            ["pjsip show endpoints", "pjsip show contacts"],
+        )
+        ami_action.assert_awaited_once_with(
+            "Originate",
+            Channel="PJSIP/101",
+            Application="Dial",
+            Data="Dongle/dongle0/880123456789,60",
+            Async="true",
+            Timeout="30000",
+        )
+
+    def test_sim_call_requires_confirmation_and_a_live_pjsip_endpoint(self) -> None:
+        self.client.post("/api/login", json={"username": "admin", "password": "test-password"})
+        with patch.object(main_module, "settings", replace(main_module.settings, live_actions_enabled=True)):
+            unconfirmed = self.client.post(
+                "/api/dongle/call",
+                json={"extension": "101", "number": "880123456789"},
+            )
+            with patch.object(
+                main_module.ami,
+                "command",
+                new_callable=AsyncMock,
+                side_effect=["Endpoint: provider/provider"],
+            ):
+                missing_endpoint = self.client.post(
+                    "/api/dongle/call",
+                    json={"extension": "101", "number": "880123456789", "confirmed": True},
+                )
+                invalid_number = self.client.post(
+                    "/api/dongle/call",
+                    json={"extension": "101", "number": "880123456789;hangup", "confirmed": True},
+                )
+            with patch.object(
+                main_module.ami,
+                "command",
+                new_callable=AsyncMock,
+                side_effect=[
+                    "Endpoint: 101/101 Unavailable 0 of inf",
+                    "Contact: 101/sip:101@192.0.2.10:5060 Unavail",
+                ],
+            ):
+                unregistered_endpoint = self.client.post(
+                    "/api/dongle/call",
+                    json={"extension": "101", "number": "880123456789", "confirmed": True},
+                )
+
+        self.assertEqual(unconfirmed.status_code, 400)
+        self.assertEqual(missing_endpoint.status_code, 404)
+        self.assertEqual(invalid_number.status_code, 422)
+        self.assertEqual(unregistered_endpoint.status_code, 409)
 
     def test_live_actions_are_blocked_in_read_only_mode(self) -> None:
         self.client.post("/api/login", json={"username": "admin", "password": "test-password"})
         read_only_settings = replace(
             main_module.settings,
-            demo_mode=False,
             live_actions_enabled=False,
             sms_send_enabled=False,
         )
@@ -427,6 +620,11 @@ class ApiTests(unittest.TestCase):
             with patch.object(main_module.ami, "command", new_callable=AsyncMock) as command:
                 action = self.client.post("/api/dongle/action", json={"action": "reset", "confirmed": True})
                 self.assertEqual(action.status_code, 409)
+                sim_call = self.client.post(
+                    "/api/dongle/call",
+                    json={"extension": "101", "number": "880123456789", "confirmed": True},
+                )
+                self.assertEqual(sim_call.status_code, 409)
                 command.assert_not_awaited()
             with patch.object(main_module.ami, "action", new_callable=AsyncMock) as ami_action:
                 hangup = self.client.post("/api/calls/hangup", json={"channel": "PJSIP/101-0001"})
@@ -441,7 +639,7 @@ class ApiTests(unittest.TestCase):
     def test_dashboard_can_send_sms_to_number_without_existing_thread(self) -> None:
         self.client.post("/api/login", json={"username": "admin", "password": "test-password"})
         number = "+8801604419501"
-        settings = replace(main_module.settings, demo_mode=False, live_actions_enabled=False, sms_send_enabled=True)
+        settings = replace(main_module.settings, live_actions_enabled=False, sms_send_enabled=True)
         with patch.object(main_module, "settings", settings):
             with patch.object(main_module.ami, "command", new_callable=AsyncMock, return_value="[dongle0] SMS queued for send") as command:
                 response = self.client.post(
@@ -467,7 +665,7 @@ class ApiTests(unittest.TestCase):
     def test_dashboard_sms_failure_is_reported_without_recording_a_sent_message(self) -> None:
         self.client.post("/api/login", json={"username": "admin", "password": "test-password"})
         number = "+8801604419502"
-        settings = replace(main_module.settings, demo_mode=False, live_actions_enabled=False, sms_send_enabled=True)
+        settings = replace(main_module.settings, live_actions_enabled=False, sms_send_enabled=True)
         with patch.object(main_module, "settings", settings):
             with patch.object(
                 main_module.ami,
@@ -491,7 +689,7 @@ class ApiTests(unittest.TestCase):
     def test_dashboard_sms_is_rejected_when_sms_sending_is_disabled(self) -> None:
         self.client.post("/api/login", json={"username": "admin", "password": "test-password"})
         number = "+8801604419503"
-        settings = replace(main_module.settings, demo_mode=False, live_actions_enabled=True, sms_send_enabled=False)
+        settings = replace(main_module.settings, live_actions_enabled=True, sms_send_enabled=False)
         with patch.object(main_module, "settings", settings):
             with patch.object(main_module.ami, "command", new_callable=AsyncMock) as command:
                 response = self.client.post(
@@ -521,7 +719,7 @@ class ApiTests(unittest.TestCase):
     def test_bulk_sms_queues_campaign_then_continues_after_individual_failure(self) -> None:
         self.client.post("/api/login", json={"username": "admin", "password": "test-password"})
         numbers = ["+8801604419504", "8801604419505", "+8801604419506"]
-        settings = replace(main_module.settings, demo_mode=False, live_actions_enabled=False, sms_send_enabled=True)
+        settings = replace(main_module.settings, live_actions_enabled=False, sms_send_enabled=True)
         with patch.object(main_module, "settings", settings):
             with patch.object(
                 main_module.ami,
@@ -574,7 +772,7 @@ class ApiTests(unittest.TestCase):
     def test_bulk_sms_persists_chan_dongle_command_failure(self) -> None:
         self.client.post("/api/login", json={"username": "admin", "password": "test-password"})
         number = "+8801604419510"
-        settings = replace(main_module.settings, demo_mode=False, sms_send_enabled=True)
+        settings = replace(main_module.settings, sms_send_enabled=True)
         with patch.object(main_module, "settings", settings):
             with patch.object(
                 main_module.ami,
@@ -605,8 +803,8 @@ class ApiTests(unittest.TestCase):
         now = main_module.utc_now()
         with main_module.database.connect() as db:
             campaign_id = db.execute(
-                """INSERT INTO sms_campaigns(message, status, total, simulated, created_at)
-                   VALUES('Service update', 'queued', 2, 0, ?)""",
+                """INSERT INTO sms_campaigns(message, status, total, created_at)
+                   VALUES('Service update', 'queued', 2, ?)""",
                 (now,),
             ).lastrowid
             db.executemany(
@@ -615,7 +813,7 @@ class ApiTests(unittest.TestCase):
                 [(campaign_id, "+8801604419520", now), (campaign_id, "+8801604419521", now)],
             )
 
-        with patch.object(main_module, "settings", replace(main_module.settings, demo_mode=False, sms_send_enabled=False)):
+        with patch.object(main_module, "settings", replace(main_module.settings, sms_send_enabled=False)):
             response = self.client.post(f"/api/broadcasts/{campaign_id}/cancel")
 
         self.assertEqual(response.status_code, 200)
@@ -627,8 +825,8 @@ class ApiTests(unittest.TestCase):
         now = main_module.utc_now()
         with main_module.database.connect() as db:
             campaign_id = db.execute(
-                """INSERT INTO sms_campaigns(message, status, total, simulated, created_at)
-                   VALUES('Service update', 'sending', 1, 0, ?)""",
+                """INSERT INTO sms_campaigns(message, status, total, created_at)
+                   VALUES('Service update', 'sending', 1, ?)""",
                 (now,),
             ).lastrowid
             db.execute(
@@ -646,23 +844,24 @@ class ApiTests(unittest.TestCase):
     def test_bulk_sms_campaign_supports_more_than_500_recipients(self) -> None:
         self.client.post("/api/login", json={"username": "admin", "password": "test-password"})
         numbers = [f"+88016044{number:06d}" for number in range(501)]
-        response = self.client.post(
-            "/api/broadcasts/send",
-            json={"sms_numbers": numbers, "sms_message": "Service update"},
-        )
+        with patch.object(main_module, "settings", replace(main_module.settings, sms_send_enabled=True)):
+            response = self.client.post(
+                "/api/broadcasts/send",
+                json={"sms_numbers": numbers, "sms_message": "Service update"},
+            )
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["total"], 501)
-        self.assertEqual(response.json()["status"], "completed")
-        self.assertTrue(response.json()["simulated"])
-        self.assertEqual(len(response.json()["results"]), 501)
+        self.assertEqual(response.json()["status"], "queued")
+        self.assertEqual(response.json()["pending"], 501)
+        self.assertEqual(response.json()["results"], [])
         campaigns = self.client.get("/api/broadcasts")
         self.assertEqual(campaigns.status_code, 200)
         self.assertEqual(campaigns.json()[0]["total"], 501)
 
     def test_bulk_sms_rejects_duplicate_numbers_with_or_without_plus(self) -> None:
         self.client.post("/api/login", json={"username": "admin", "password": "test-password"})
-        settings = replace(main_module.settings, demo_mode=False, sms_send_enabled=True)
+        settings = replace(main_module.settings, sms_send_enabled=True)
         with patch.object(main_module, "settings", settings):
             with patch.object(main_module.ami, "command", new_callable=AsyncMock) as command:
                 response = self.client.post(
@@ -679,7 +878,7 @@ class ApiTests(unittest.TestCase):
 
     def test_bulk_sms_endpoint_rejects_voice_targets(self) -> None:
         self.client.post("/api/login", json={"username": "admin", "password": "test-password"})
-        settings = replace(main_module.settings, demo_mode=False, sms_send_enabled=True)
+        settings = replace(main_module.settings, sms_send_enabled=True)
         with patch.object(main_module, "settings", settings):
             with patch.object(main_module.ami, "command", new_callable=AsyncMock) as command:
                 response = self.client.post(

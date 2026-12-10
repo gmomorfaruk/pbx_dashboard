@@ -82,7 +82,6 @@ class Database:
                     message TEXT NOT NULL,
                     status TEXT NOT NULL,
                     total INTEGER NOT NULL,
-                    simulated INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
                     started_at TEXT,
                     finished_at TEXT
@@ -130,16 +129,17 @@ class Database:
             if "source_key" not in cdr_columns:
                 db.execute("ALTER TABLE cdr ADD COLUMN source_key TEXT")
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS cdr_source_key_idx ON cdr(source_key)")
-            for number in ("101", "104", "106"):
-                db.execute(
-                    """INSERT OR IGNORE INTO extensions
-                       (number, display_name, secret_enc, managed, created_at)
-                       VALUES (?, ?, NULL, 0, ?)""",
-                    (number, f"Imported extension {number} (unverified)", utc_now()),
-                )
+            db.execute(
+                """DELETE FROM extensions
+                   WHERE (number, display_name) IN (
+                       ('101', 'Imported extension 101 (unverified)'),
+                       ('104', 'Imported extension 104 (unverified)'),
+                       ('106', 'Imported extension 106 (unverified)')
+                   ) AND managed=0 AND secret_enc IS NULL"""
+            )
             db.execute(
                 "INSERT OR IGNORE INTO settings(key, value) VALUES('network', ?)",
-                (json.dumps({"mode": "static", "public_ip": "", "local_subnets": [], "ddns_hostname": "", "transport_name": ""}),),
+                (json.dumps({"mode": "static", "public_ip": "", "private_ip": "", "vpn_ip": "", "local_subnets": [], "ddns_hostname": "", "transport_name": ""}),),
             )
             db.execute(
                 "INSERT OR IGNORE INTO settings(key, value) VALUES('routing', ?)",

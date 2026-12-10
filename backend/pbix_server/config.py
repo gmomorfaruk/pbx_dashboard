@@ -14,8 +14,8 @@ class Settings:
     db_path: Path
     cdr_csv_path: Path
     cdr_csv_timezone: str
-    demo_mode: bool
     asterisk_dir: Path
+    pjsip_custom_path: Path
     backup_dir: Path
     ami_host: str
     ami_port: int
@@ -30,6 +30,11 @@ class Settings:
     endpoint_create_enabled: bool
     live_actions_enabled: bool
     sms_send_enabled: bool
+    reload_enabled: bool
+    public_ip: str
+    private_ip: str
+    vpn_ip: str
+    local_subnets: list[str]
     public_base_url: str
     webhook_url: str
     webhook_token: str
@@ -37,16 +42,12 @@ class Settings:
 
     @classmethod
     def from_env(cls) -> "Settings":
-        demo_mode = _bool("PBIX_DEMO_MODE")
         return cls(
-            db_path=Path(
-                os.getenv("PBIX_DEMO_DB_PATH", "./data/pbix_dashboard_demo.db")
-                if demo_mode else os.getenv("PBIX_DB_PATH", "./data/pbix_dashboard.db")
-            ),
+            db_path=Path(os.getenv("PBIX_DB_PATH", "./data/pbix_dashboard.db")),
             cdr_csv_path=Path(os.getenv("PBIX_CDR_CSV_PATH", "/var/log/asterisk/cdr-csv/Master.csv")),
             cdr_csv_timezone=os.getenv("PBIX_CDR_CSV_TIMEZONE", "local").strip().lower(),
-            demo_mode=demo_mode,
             asterisk_dir=Path(os.getenv("ASTERISK_CONFIG_DIR", "/etc/asterisk")),
+            pjsip_custom_path=Path(os.getenv("PBIX_PJSIP_CUSTOM_PATH", "/etc/asterisk/pjsip_custom.conf")),
             backup_dir=Path(os.getenv("ASTERISK_BACKUP_DIR", "/var/backups/asterisk-dashboard")),
             ami_host=os.getenv("AMI_HOST", "127.0.0.1"),
             ami_port=int(os.getenv("AMI_PORT", "5038")),
@@ -61,6 +62,15 @@ class Settings:
             endpoint_create_enabled=_bool("PBIX_ENDPOINT_CREATE_ENABLED"),
             live_actions_enabled=_bool("PBIX_LIVE_ACTIONS_ENABLED"),
             sms_send_enabled=_bool("PBIX_SMS_SEND_ENABLED"),
+            reload_enabled=_bool("PBIX_RELOAD_ENABLED"),
+            public_ip=os.getenv("PBIX_PUBLIC_IP", "").strip(),
+            private_ip=os.getenv("PBIX_PRIVATE_IP", "").strip(),
+            vpn_ip=os.getenv("PBIX_VPN_IP", "").strip(),
+            local_subnets=[
+                subnet.strip()
+                for subnet in os.getenv("PBIX_LOCAL_SUBNETS", "").split(",")
+                if subnet.strip()
+            ],
             public_base_url=os.getenv("PBIX_PUBLIC_BASE_URL", "http://127.0.0.1:8000"),
             webhook_url=os.getenv("PBIX_OUTBOUND_WEBHOOK_URL", ""),
             webhook_token=os.getenv("PBIX_OUTBOUND_WEBHOOK_TOKEN", ""),

@@ -7,9 +7,9 @@ Wants=network-online.target
 Type=simple
 User=asterisk
 Group=asterisk
-WorkingDirectory=/opt/pbix-server/backend
+WorkingDirectory=/opt/pbix-server
 EnvironmentFile=/etc/pbix-dashboard.env
-ExecStart=/opt/pbix-server/venv/bin/uvicorn pbix_server.main:app --host 127.0.0.1 --port 8000
+ExecStart=/opt/pbix-server/.venv/bin/uvicorn pbix_server.main:app --app-dir /opt/pbix-server/backend --host 127.0.0.1 --port 8000
 Restart=on-failure
 RestartSec=3
 UMask=0027
@@ -17,7 +17,8 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/lib/pbix-dashboard /var/backups/asterisk-dashboard /etc/asterisk /var/spool/asterisk/monitor
+ReadWritePaths=/var/lib/pbix-dashboard /etc/asterisk
+ReadWritePaths=-/var/backups/asterisk-dashboard -/var/spool/asterisk/monitor
 
 [Install]
 WantedBy=multi-user.target

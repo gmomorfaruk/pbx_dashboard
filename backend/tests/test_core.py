@@ -9,7 +9,7 @@ from pathlib import Path
 from cryptography.fernet import Fernet
 
 from pbix_server.ami import AMIError
-from pbix_server.asterisk import AsteriskConfig, ConfigError
+from pbix_server.asterisk import AsteriskConfig, ConfigError, parse_custom_pjsip_endpoints
 from pbix_server.config import Settings
 from pbix_server.db import Database, utc_now
 from pbix_server.security import Security
@@ -18,14 +18,19 @@ from pbix_server.security import Security
 class FakeAMI:
     def __init__(self) -> None:
         self.commands: list[str] = []
+        self.actions: list[tuple[str, dict[str, str]]] = []
         self.fail_next = False
 
     async def command(self, command: str) -> str:
         self.commands.append(command)
         if self.fail_next:
             self.fail_next = False
-            raise AMIError("simulated AMI failure")
+            raise AMIError("test AMI failure")
         return "success"
+
+    async def action(self, action: str, **fields: str) -> dict[str, str]:
+        self.actions.append((action, fields))
+        return {"Response": "Success"}
 
 
 class SecurityTests(unittest.TestCase):
@@ -56,8 +61,8 @@ class AsteriskConfigTests(unittest.TestCase):
             db_path=root / "dashboard.db",
             cdr_csv_path=root / "Master.csv",
             cdr_csv_timezone="utc",
-            demo_mode=False,
             asterisk_dir=self.asterisk_dir,
+            pjsip_custom_path=self.asterisk_dir / "pjsip_custom.conf",
             backup_dir=self.backup_dir,
             ami_host="127.0.0.1",
             ami_port=5038,
@@ -72,6 +77,11 @@ class AsteriskConfigTests(unittest.TestCase):
             endpoint_create_enabled=False,
             live_actions_enabled=False,
             sms_send_enabled=False,
+            reload_enabled=False,
+            public_ip="",
+            private_ip="",
+            vpn_ip="",
+            local_subnets=[],
             public_base_url="http://127.0.0.1:8000",
             webhook_url="",
             webhook_token="",
@@ -80,6 +90,19 @@ class AsteriskConfigTests(unittest.TestCase):
         self.db = Database(self.settings.db_path)
         self.db.initialize()
         self.security = Security(self.settings.session_secret, self.settings.secret_key, "admin", "password")
+        with self.db.connect() as db:
+            for number in ("101", "104"):
+                db.execute(
+                    """INSERT INTO extensions(number, display_name, secret_enc, managed, created_at)
+                       VALUES(?,?,?,?,?)""",
+                    (
+                        number,
+                        f"Test extension {number}",
+                        self.security.encrypt_secret("a-sufficient-test-secret"),
+                        0,
+                        utc_now(),
+                    ),
+                )
         self.ami = FakeAMI()
         self.compiler = AsteriskConfig(self.settings, self.db, self.security, self.ami)  # type: ignore[arg-type]
 
@@ -111,9 +134,10 @@ class AsteriskConfigTests(unittest.TestCase):
         self.assertNotIn("max_contacts=", endpoint_block)
         self.assertNotIn("qualify_frequency=", endpoint_block)
         self.assertIn("max_contacts=1", auth_and_aor)
+        self.assertIn("remove_existing=yes", auth_and_aor)
         self.assertIn("qualify_frequency=60", auth_and_aor)
         self.assertIn('transport=pbix-transport-udp', generated)
-        self.assertIn('allow_reload=no', transport)
+        self.assertIn('allow_reload=yes', transport)
         self.assertIn('#include "pjsip_users_custom.conf"', base)
         self.assertIn("exten => 101,1,NoOp(existing)", (self.asterisk_dir / "extensions.conf").read_text())
         self.assertEqual(len(list(self.backup_dir.glob("*.bak"))), 4)
@@ -144,16 +168,55 @@ class AsteriskConfigTests(unittest.TestCase):
         }))
         generated = (self.asterisk_dir / "extensions_custom.conf").read_text()
         base = (self.asterisk_dir / "extensions.conf").read_text()
-        self.assertIn("Dial(PJSIP/111,12)", generated)
-        self.assertIn("Dial(PJSIP/112,12)", generated)
+        self.assertIn("DB(groups/", generated)
+        self.assertIn("Dial(PJSIP/${PBIX_EXT},12)", generated)
+        self.assertIn("PJSIP_DIAL_CONTACTS(${PBIX_EXT})", generated)
+        self.assertIn('DEVICE_STATE(PJSIP/${PBIX_EXT})', generated)
         self.assertIn("Busy(5)", generated)
         self.assertIn("[pbix-sms-hook]", generated)
         self.assertIn("[from-gsm]", base)
         self.assertNotIn("[pbix-from-gsm]", base)
 
+    def test_empty_department_route_still_reads_dynamic_astdb_slots(self) -> None:
+        with self.db.connect() as db:
+            group_id = db.execute(
+                "INSERT INTO departments(name, created_at) VALUES('Empty group', ?)", (utc_now(),)
+            ).lastrowid
+        asyncio.run(self.compiler.sync_routes({
+            "mode": "sequential",
+            "steps": [{"type": "department", "department_id": group_id, "timeout": 12}],
+            "fallback": "hangup",
+        }))
+        generated = (self.asterisk_dir / "extensions_custom.conf").read_text()
+        self.assertIn(f"DB(groups/{group_id}/prio1)", generated)
+        self.assertIn("PJSIP_DIAL_CONTACTS(${PBIX_EXT})", generated)
+
+    def test_dynamic_dns_updates_transport_and_dns_manager_together(self) -> None:
+        asyncio.run(self.compiler.apply_transport(
+            "pbx.example.test",
+            ["192.168.10.0/24"],
+            "pbix-transport-udp",
+            ddns_hostname="pbx.example.test",
+        ))
+        transport = (self.asterisk_dir / "pjsip_transport_custom.conf").read_text()
+        dnsmgr = (self.asterisk_dir / "dnsmgr.conf").read_text()
+        self.assertIn("external_media_address=pbx.example.test", transport)
+        self.assertIn("external_signaling_address=pbx.example.test", transport)
+        self.assertIn("allow_reload=yes", transport)
+        self.assertIn("enable=yes", dnsmgr)
+        self.assertEqual(self.ami.commands, ["dnsmgr reload", "pjsip reload"])
+
+    def test_simultaneous_routing_is_rejected(self) -> None:
+        with self.assertRaises(ConfigError):
+            asyncio.run(self.compiler.sync_routes({
+                "mode": "simultaneous",
+                "steps": [{"type": "user", "extension": "101", "timeout": 20}],
+                "fallback": "hangup",
+            }))
+
     def test_schedule_compiles_business_and_after_hours_branches(self) -> None:
         asyncio.run(self.compiler.sync_routes({
-            "mode": "simultaneous",
+            "mode": "sequential",
             "steps": [{"type": "user", "extension": "101", "timeout": 20}],
             "fallback": "hangup",
             "business_hours": {"enabled": True, "start": "09:00", "end": "17:00", "timezone": "UTC", "days": [1, 2, 3, 4, 5]},
@@ -166,6 +229,51 @@ class AsteriskConfigTests(unittest.TestCase):
         self.assertIn("Dial(PJSIP/104,10)", generated)
         self.assertIn("same => n(business)", generated)
         self.assertIn("Dial(PJSIP/101,20)", generated)
+
+    def test_custom_pjsip_parser_discovers_only_numeric_endpoint_sections(self) -> None:
+        endpoints = parse_custom_pjsip_endpoints(
+            """[201]
+type=endpoint
+callerid="Billing desk" <201>
+[provider]
+type=endpoint
+[202]
+type=auth
+[203]
+type=endpoint
+"""
+        )
+        self.assertEqual(endpoints, {"201": "Billing desk", "203": "PJSIP endpoint 203"})
+
+    def test_group_priorities_clear_stale_slots_and_active_group(self) -> None:
+        with self.db.connect() as db:
+            group_id = db.execute(
+                "INSERT INTO departments(name, created_at) VALUES('Routing', ?)", (utc_now(),)
+            ).lastrowid
+        self._add_user("211", group_id)
+        self._add_user("212", group_id)
+        with self.db.connect() as db:
+            db.execute("UPDATE extensions SET available=0 WHERE number='211'")
+        asyncio.run(self.compiler.sync_group_priorities(group_id))
+        self.assertIn(
+            ("DBDelTree", {"Family": "groups", "KeyTree": f"{group_id}/prio"}),
+            self.ami.actions,
+        )
+        self.assertIn(
+            ("DBPut", {"Family": "groups", "Key": f"{group_id}/prio2", "Val": "212"}),
+            self.ami.actions,
+        )
+        self.assertIn(
+            ("DBPut", {"Family": "routing", "Key": "active_group", "Val": str(group_id)}),
+            self.ami.actions,
+        )
+        self.ami.actions.clear()
+        asyncio.run(self.compiler.sync_group_priorities(None, (group_id,)))
+        self.assertIn(
+            ("DBDelTree", {"Family": "groups", "KeyTree": f"{group_id}/prio"}),
+            self.ami.actions,
+        )
+        self.assertIn(("DBDel", {"Family": "routing", "Key": "active_group"}), self.ami.actions)
 
     def test_failed_ami_reload_restores_existing_files_and_removes_new_include(self) -> None:
         original_pjsip = (self.asterisk_dir / "pjsip.conf").read_text()

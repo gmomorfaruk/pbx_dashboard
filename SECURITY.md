@@ -10,7 +10,6 @@ Before a public release, the maintainer should enable and verify a private repor
 
 ## Deployment safeguards
 
-- Keep demo mode enabled until the target PBX integration is explicitly reviewed.
 - Keep each live-action and configuration-write flag disabled unless its specific operation has been approved.
 - Do not expose AMI port 5038 to the public internet.
 - Run the web API with the least privileges practical; avoid running it as root.

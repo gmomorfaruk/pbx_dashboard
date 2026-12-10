@@ -1,10 +1,10 @@
 # Contributing
 
-Thank you for helping improve PBIX Server. The project is an Asterisk administration dashboard, so changes must preserve the read-only and demo-mode boundaries unless the maintainer explicitly approves a focused behavior change.
+Thank you for helping improve PBIX Server. The project is an Asterisk administration dashboard, so changes must preserve authenticated access and per-operation safeguards.
 
 ## Development setup
 
-Follow the [local development steps in the README](./README.md#local-development). Keep `PBIX_DEMO_MODE=1` for development unless a task specifically requires integration testing against a separately approved test PBX.
+Follow the [local development steps in the README](./README.md#local-development). Use mocked AMI responses in tests; do not connect tests to a production PBX.
 
 Install the backend development dependencies before running tests:
 
@@ -26,7 +26,7 @@ Add focused tests for behavior changes. Do not include generated frontend build 
 Keep these safeguards intact:
 
 - Live SMS, device/call actions, endpoint creation, and Asterisk configuration writes have separate server-side opt-in switches.
-- Demo actions must remain simulated and must not reach AMI or external services.
+- Use only allowlisted AMI commands/actions and keep tests isolated from external services.
 - Never enable live actions by default or weaken backend authorization to make a frontend control appear available.
 - Do not change existing Asterisk contexts or dongle mappings as an incidental part of dashboard work.
 

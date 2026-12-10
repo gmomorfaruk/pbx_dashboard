@@ -43,7 +43,7 @@ def read_agi_environment() -> dict[str, str]:
 def main() -> int:
     agi = read_agi_environment()
     caller = agi.get("agi_callerid", "")
-    sms_base64 = agi.get("sms_base64", "")
+    sms_base64 = agi.get("sms_base64", "") or agi.get("agi_sms_base64", "")
     if not caller or not sms_base64:
         print("PBIX SMS hook missing caller or SMS_BASE64 AGI variable", file=sys.stderr)
         return 1
