@@ -38,8 +38,8 @@ logger = logging.getLogger(__name__)
 SAFE_RELOAD_COMMANDS = (
     "dialplan reload",
     "module reload res_pjsip.so",
-    "dongle reload now",
 )
+USSD_RESPONSE_TIMEOUT_SECONDS = 30
 
 
 @asynccontextmanager
@@ -154,6 +154,8 @@ def require_hook(x_hook_token: str | None = Header(default=None)) -> None:
 
 
 def require_config_writes() -> None:
+    if settings.demo_mode:
+        raise HTTPException(status_code=409, detail="Asterisk configuration writes are disabled in demo mode")
     if not settings.config_write_enabled:
         raise HTTPException(status_code=409, detail="Asterisk config writes are disabled")
 
@@ -169,6 +171,8 @@ def _directory_writable_or_creatable(path: Path) -> bool:
 
 
 def endpoint_creation_enabled() -> bool:
+    if settings.demo_mode:
+        return False
     config_dir = settings.asterisk_dir
     pjsip_config = config_dir / "pjsip.conf"
     return (
@@ -181,6 +185,8 @@ def endpoint_creation_enabled() -> bool:
 
 
 def require_endpoint_creation() -> None:
+    if settings.demo_mode:
+        raise HTTPException(status_code=409, detail="SIP endpoint creation is disabled in demo mode")
     if not settings.endpoint_create_enabled:
         raise HTTPException(status_code=409, detail="SIP endpoint creation is disabled")
     pjsip_config = settings.asterisk_dir / "pjsip.conf"
@@ -214,16 +220,22 @@ def configured_pjsip_endpoints() -> dict[str, str]:
 
 
 def require_live_actions() -> None:
+    if settings.demo_mode:
+        raise HTTPException(status_code=409, detail="Live PBX actions are disabled in demo mode")
     if not settings.live_actions_enabled:
         raise HTTPException(status_code=409, detail="Live PBX actions are disabled in read-only mode")
 
 
 def require_sms_sending() -> None:
+    if settings.demo_mode:
+        raise HTTPException(status_code=409, detail="Outbound SMS sending is disabled in demo mode")
     if not settings.sms_send_enabled:
         raise HTTPException(status_code=409, detail="Outbound SMS sending is disabled; set PBIX_SMS_SEND_ENABLED=1 to enable it")
 
 
 def require_pbx_reload() -> None:
+    if settings.demo_mode:
+        raise HTTPException(status_code=409, detail="PBX reload is disabled in demo mode")
     if not settings.reload_enabled:
         raise HTTPException(status_code=409, detail="PBX reload is disabled; set PBIX_RELOAD_ENABLED=1 to enable it")
 
@@ -283,6 +295,8 @@ def handle_backend_error(exc: Exception) -> HTTPException:
         return HTTPException(status_code=400, detail=str(exc))
     if isinstance(exc, AMIError):
         return HTTPException(status_code=503, detail=str(exc))
+    if isinstance(exc, OSError):
+        return HTTPException(status_code=503, detail=f"Local PBX file operation failed: {exc}")
     if isinstance(exc, HTTPException):
         return exc
     return HTTPException(status_code=500, detail="The requested PBX operation failed")
@@ -299,11 +313,12 @@ def sync_cdr_csv_if_live() -> None:
 def health() -> dict:
     return {
         "status": "ok",
-        "config_writes_enabled": settings.config_write_enabled,
+        "demo_mode": settings.demo_mode,
+        "config_writes_enabled": settings.config_write_enabled and not settings.demo_mode,
         "endpoint_creation_enabled": endpoint_creation_enabled(),
-        "live_actions_enabled": settings.live_actions_enabled,
-        "sms_send_enabled": settings.sms_send_enabled,
-        "reload_enabled": settings.reload_enabled,
+        "live_actions_enabled": settings.live_actions_enabled and not settings.demo_mode,
+        "sms_send_enabled": settings.sms_send_enabled and not settings.demo_mode,
+        "reload_enabled": settings.reload_enabled and not settings.demo_mode,
     }
 
 
@@ -314,8 +329,8 @@ def login(body: LoginBody, request: Request, response: Response) -> dict:
     attempts = [stamp for stamp in login_attempts.get(client, []) if now - stamp < 900]
     if len(attempts) >= 10:
         raise HTTPException(status_code=429, detail="Too many login attempts")
-    if not settings.admin_password or not settings.session_secret:
-        raise HTTPException(status_code=503, detail="Configure PBIX_ADMIN_PASSWORD and PBIX_SESSION_SECRET before logging in")
+    if not settings.admin_username or not settings.admin_password or not settings.session_secret:
+        raise HTTPException(status_code=503, detail="Configure PBIX_ADMIN_USERNAME, PBIX_ADMIN_PASSWORD, and PBIX_SESSION_SECRET before logging in")
     if not security.verify_admin(body.username, body.password):
         attempts.append(now)
         login_attempts[client] = attempts
@@ -338,11 +353,12 @@ def logout(response: Response) -> dict:
 def session(request: Request) -> dict:
     return {
         "authenticated": security.verify_session(request.cookies.get("pbix_session")),
-        "live_actions_enabled": settings.live_actions_enabled,
-        "sms_send_enabled": settings.sms_send_enabled,
-        "config_writes_enabled": settings.config_write_enabled,
+        "demo_mode": settings.demo_mode,
+        "live_actions_enabled": settings.live_actions_enabled and not settings.demo_mode,
+        "sms_send_enabled": settings.sms_send_enabled and not settings.demo_mode,
+        "config_writes_enabled": settings.config_write_enabled and not settings.demo_mode,
         "endpoint_creation_enabled": endpoint_creation_enabled(),
-        "reload_enabled": settings.reload_enabled,
+        "reload_enabled": settings.reload_enabled and not settings.demo_mode,
     }
 
 
@@ -370,11 +386,17 @@ async def overview(_: None = Depends(require_admin)) -> dict:
     try:
         channels = await ami.command("core show channels concise")
         dongle = await ami.command("dongle show devices")
+        endpoints = await ami.command("pjsip show endpoints")
+        dongle_lines = [line for line in dongle.splitlines() if re.search(r"^\s*dongle0\b", line)]
         return {
             "active_channels": sum(bool(line.strip()) for line in channels.splitlines()),
             "channels": channels.splitlines()[:100],
             "dongle": dongle,
-            "extensions": database.row("SELECT COUNT(*) AS count FROM extensions")["count"],
+            "dongle_available": any(
+                re.search(r"\b(?:free|dialing|alerting|incoming|waiting|busy|in\s+use)\b", line, re.IGNORECASE)
+                for line in dongle_lines
+            ),
+            "extensions": len(numeric_pjsip_endpoints(endpoints)),
             "messages": database.row("SELECT COUNT(*) AS count FROM messages WHERE status='open'")["count"],
         }
     except Exception as exc:
@@ -482,8 +504,8 @@ async def list_extensions(_: None = Depends(require_admin)) -> list[dict]:
         raise handle_backend_error(exc) from exc
     endpoint_numbers = numeric_pjsip_endpoints(endpoints)
     configured = configured_pjsip_endpoints()
-    discovered_numbers = endpoint_numbers | set(configured)
-    rows = [row for row in rows if row["managed"] or row["number"] in discovered_numbers]
+    discovered_numbers = endpoint_numbers
+    rows = [row for row in rows if row["number"] in discovered_numbers]
     existing_numbers = {row["number"] for row in rows}
     for row in rows:
         row["discovered"] = row["number"] in discovered_numbers
@@ -1018,9 +1040,74 @@ async def dongle_action(body: DongleAction, _: None = Depends(require_admin)) ->
         else:
             raise HTTPException(status_code=400, detail="Unsupported dongle action")
         require_live_actions()
+        if body.action == "ussd":
+            request_id = secrets.token_urlsafe(18)
+            now = utc_now()
+            with database.connect() as db:
+                pending = db.execute(
+                    "SELECT id, created_at FROM ussd_requests WHERE device='dongle0' AND status='pending' LIMIT 1"
+                ).fetchone()
+                if pending:
+                    created_at = datetime.fromisoformat(pending["created_at"])
+                    expired = datetime.now(timezone.utc) - created_at.astimezone(timezone.utc) >= timedelta(
+                        seconds=USSD_RESPONSE_TIMEOUT_SECONDS
+                    )
+                    if expired:
+                        db.execute(
+                            """UPDATE ussd_requests
+                               SET status='timeout', response=?, updated_at=?
+                               WHERE id=? AND status='pending'""",
+                            ("The network did not return a USSD response before the timeout.", now, pending["id"]),
+                        )
+                    else:
+                        raise HTTPException(
+                            status_code=409,
+                            detail="A USSD request is already waiting for a network response",
+                        )
+                db.execute(
+                    """INSERT INTO ussd_requests(id, device, code, status, created_at, updated_at)
+                       VALUES(?, 'dongle0', ?, 'pending', ?, ?)""",
+                    (request_id, body.value, now, now),
+                )
+            try:
+                result = await ami.command(command)
+            except Exception:
+                with database.connect() as db:
+                    db.execute(
+                        "UPDATE ussd_requests SET status='failed', updated_at=? WHERE id=?",
+                        (utc_now(), request_id),
+                    )
+                raise
+            return {
+                "request_id": request_id,
+                "status": "pending",
+                "result": result.strip() or "USSD request sent; waiting for the network response.",
+            }
         return {"result": await ami.command(command)}
     except (AMIError, ConfigError) as exc:
         raise handle_backend_error(exc) from exc
+
+
+@app.get("/api/dongle/ussd/{request_id}")
+def get_ussd_result(request_id: str, _: None = Depends(require_admin)) -> dict:
+    row = database.row("SELECT * FROM ussd_requests WHERE id=?", (request_id,))
+    if not row:
+        raise HTTPException(status_code=404, detail="USSD request not found")
+    if row["status"] == "pending":
+        created_at = datetime.fromisoformat(row["created_at"])
+        if datetime.now(timezone.utc) - created_at.astimezone(timezone.utc) >= timedelta(seconds=USSD_RESPONSE_TIMEOUT_SECONDS):
+            with database.connect() as db:
+                db.execute(
+                    "UPDATE ussd_requests SET status='timeout', updated_at=? WHERE id=? AND status='pending'",
+                    (utc_now(), request_id),
+                )
+            row = database.row("SELECT * FROM ussd_requests WHERE id=?", (request_id,)) or row
+    return {
+        "request_id": row["id"],
+        "status": row["status"],
+        "response": row["response"],
+        "network_type": row["network_type"],
+    }
 
 
 def insert_message(direction: str, number: str, message: str, source: str, thread_id: str | None = None) -> dict:
@@ -1242,12 +1329,17 @@ def sms_campaign_detail(campaign_id: int) -> dict:
 async def incoming_sms(request: Request, _: None = Depends(require_hook)) -> dict:
     try:
         payload = await request.json()
-        encoded = payload.get("sms_base64") or payload.get("SMS_BASE64") or payload.get("sms")
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="Incoming SMS payload must be a JSON object")
+        encoded = payload.get("sms_base64") or payload.get("SMS_BASE64")
         sender = str(payload.get("from") or payload.get("caller") or payload.get("callerid") or "")
-        if not re.fullmatch(r"\+?[0-9]{7,16}", sender):
+        if not re.fullmatch(r"(?=.*[A-Za-z0-9])[A-Za-z0-9+._ -]{1,32}", sender):
             raise HTTPException(status_code=400, detail="Invalid sender number")
         try:
-            message = base64.b64decode(encoded, validate=True).decode("utf-8") if encoded else str(payload["message"])
+            if encoded:
+                message = base64.b64decode(encoded, validate=True).decode("utf-8")
+            else:
+                message = str(payload.get("message") or payload.get("sms") or "")
         except (ValueError, UnicodeDecodeError, KeyError) as exc:
             raise HTTPException(status_code=400, detail="Invalid SMS payload") from exc
         if not message or len(message) > 1600:
@@ -1270,6 +1362,49 @@ async def incoming_sms(request: Request, _: None = Depends(require_hook)) -> dic
         raise
     except (ValueError, TypeError) as exc:
         raise HTTPException(status_code=400, detail="Malformed incoming SMS request") from exc
+
+
+@app.post("/api/hooks/incoming-ussd")
+async def incoming_ussd(request: Request, _: None = Depends(require_hook)) -> dict:
+    try:
+        payload = await request.json()
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="Incoming USSD payload must be a JSON object")
+        encoded = payload.get("ussd_base64") or payload.get("USSD_BASE64")
+        device = str(payload.get("device") or payload.get("dongle") or "dongle0")
+        network_type = str(payload.get("type") or payload.get("USSD_TYPE") or "")
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", device):
+            raise HTTPException(status_code=400, detail="Invalid dongle device name")
+        try:
+            response_text = base64.b64decode(encoded, validate=True).decode("utf-8") if encoded else str(payload.get("response") or payload.get("ussd") or "")
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise HTTPException(status_code=400, detail="Invalid USSD response payload") from exc
+        if not response_text and network_type != "5":
+            raise HTTPException(status_code=400, detail="USSD response is empty")
+        if len(response_text) > 4000:
+            raise HTTPException(status_code=400, detail="USSD response is too long")
+        status = "timeout" if network_type == "5" else "responded"
+        if status == "timeout" and not response_text:
+            response_text = "The network did not return a USSD response."
+        with database.connect() as db:
+            pending = db.execute(
+                """SELECT id FROM ussd_requests
+                   WHERE device=? AND status='pending' ORDER BY created_at DESC LIMIT 1""",
+                (device,),
+            ).fetchone()
+            if not pending:
+                return {"received": True, "matched": False}
+            db.execute(
+                """UPDATE ussd_requests
+                   SET status=?, response=?, network_type=?, updated_at=?
+                   WHERE id=? AND status='pending'""",
+                (status, response_text, network_type, utc_now(), pending["id"]),
+            )
+        return {"received": True, "matched": True, "request_id": pending["id"]}
+    except HTTPException:
+        raise
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail="Malformed incoming USSD request") from exc
 
 
 @app.get("/api/messages")
@@ -1522,7 +1657,7 @@ RECORDING_FILENAME_RE = re.compile(
 
 
 def _recordings_root() -> Path:
-    return Path(os.environ.get("PBIX_RECORDINGS_DIR") or "/var/spool/asterisk/monitor").resolve()
+    return settings.recordings_dir.resolve()
 
 
 def _recording_metadata(filename: str) -> dict:
@@ -1726,7 +1861,17 @@ async def record_call(body: CallAction, _: None = Depends(require_admin)) -> dic
         raise HTTPException(status_code=400, detail="Invalid channel name")
     require_live_actions()
     try:
-        return await ami.action("MixMonitor", Channel=body.channel, File=f"/var/spool/asterisk/monitor/{int(time.time())}.wav")
+        recordings_dir = _recordings_root()
+        recordings_dir.mkdir(parents=True, exist_ok=True, mode=0o750)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        channel_identity = re.sub(r"[^A-Za-z0-9._-]", "_", body.channel.split("/", 1)[-1].split("-", 1)[0])[:64] or "call"
+        filename = f"call-{stamp}-{channel_identity}-active-{secrets.token_hex(8)}.wav"
+        result = await ami.action(
+            "MixMonitor",
+            Channel=body.channel,
+            File=str(recordings_dir / filename),
+        )
+        return {**result, "file": filename}
     except Exception as exc:
         raise handle_backend_error(exc) from exc
 

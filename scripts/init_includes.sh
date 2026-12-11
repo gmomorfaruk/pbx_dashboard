@@ -16,6 +16,10 @@ for base in pjsip.conf extensions.conf; do
     echo "Required file is missing: ${ASTERISK_DIR}/${base}; no files changed." >&2
     exit 1
   fi
+  if [[ -L "${ASTERISK_DIR}/${base}" ]]; then
+    echo "Refusing to edit symlinked Asterisk config: ${ASTERISK_DIR}/${base}" >&2
+    exit 1
+  fi
 done
 
 if ! id "${ASTERISK_SERVICE_USER}" >/dev/null 2>&1 || ! getent group "${ASTERISK_GROUP}" >/dev/null; then
@@ -47,6 +51,12 @@ ensure_managed_file() {
   local name="$1"
   local target="${ASTERISK_DIR}/${name}"
   if [[ -e "${target}" ]]; then
+    if [[ -L "${target}" || ! -f "${target}" ]]; then
+      echo "Refusing to use a non-regular managed file: ${target}" >&2
+      exit 1
+    fi
+    chown "${ASTERISK_SERVICE_USER}:${ASTERISK_GROUP}" "${target}"
+    chmod 0640 "${target}"
     return
   fi
   : >"${BACKUP_DIR}/${name}.${stamp}.bak"
@@ -54,7 +64,36 @@ ensure_managed_file() {
   chmod 0600 "${BACKUP_DIR}/${name}.${stamp}.bak"
   local tmp
   tmp="$(mktemp "${ASTERISK_DIR}/.${name}.XXXXXX")"
-  printf '; Managed by PBIX Server. Do not edit the existing base configuration here.\n' >"${tmp}"
+  if [[ "${name}" == "extensions_custom.conf" ]]; then
+    cat >"${tmp}" <<'EOF'
+; Managed by PBIX Server. Do not edit the existing base configuration here.
+[pbix-from-gsm]
+exten => s,1,NoOp(PBIX inbound GSM route)
+ same => n,MixMonitor(/var/spool/asterisk/monitor/${UNIQUEID}.wav)
+ same => n,Hangup()
+
+[pbix-sms-hook]
+exten => sms,1,NoOp(Forward inbound dongle SMS to PBIX API)
+ same => n,Set(AGIENV(SMS_BASE64)=${SMS_BASE64})
+ same => n,AGI(/usr/local/lib/pbix-dashboard/incoming_sms_agi.py)
+ same => n,Hangup()
+
+[pbix-ussd-hook]
+exten => ussd,1,NoOp(Forward incoming dongle USSD response to PBIX API)
+ same => n,Set(AGIENV(USSD_BASE64)=${USSD_BASE64})
+ same => n,Set(AGIENV(USSD_TYPE)=${USSD_TYPE})
+ same => n,Set(AGIENV(DONGLENAME)=${DONGLENAME})
+ same => n,AGI(/usr/local/lib/pbix-dashboard/incoming_ussd_agi.py)
+ same => n,Hangup()
+
+[pbix-incoming]
+include => pbix-from-gsm
+include => pbix-sms-hook
+include => pbix-ussd-hook
+EOF
+  else
+    printf '; Managed by PBIX Server. Do not edit the existing base configuration here.\n' >"${tmp}"
+  fi
   chown "${ASTERISK_SERVICE_USER}:${ASTERISK_GROUP}" "${tmp}"
   chmod 0640 "${tmp}"
   mv -f "${tmp}" "${target}"

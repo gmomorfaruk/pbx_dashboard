@@ -14,6 +14,7 @@ class Settings:
     db_path: Path
     cdr_csv_path: Path
     cdr_csv_timezone: str
+    recordings_dir: Path
     asterisk_dir: Path
     pjsip_custom_path: Path
     backup_dir: Path
@@ -23,6 +24,7 @@ class Settings:
     ami_password: str
     admin_username: str
     admin_password: str
+    demo_mode: bool
     session_secret: str
     secret_key: str
     hook_token: str
@@ -46,15 +48,17 @@ class Settings:
             db_path=Path(os.getenv("PBIX_DB_PATH", "./data/pbix_dashboard.db")),
             cdr_csv_path=Path(os.getenv("PBIX_CDR_CSV_PATH", "/var/log/asterisk/cdr-csv/Master.csv")),
             cdr_csv_timezone=os.getenv("PBIX_CDR_CSV_TIMEZONE", "local").strip().lower(),
+            recordings_dir=Path(os.getenv("PBIX_RECORDINGS_DIR", "/var/spool/asterisk/monitor")),
             asterisk_dir=Path(os.getenv("ASTERISK_CONFIG_DIR", "/etc/asterisk")),
-            pjsip_custom_path=Path(os.getenv("PBIX_PJSIP_CUSTOM_PATH", "/etc/asterisk/pjsip_custom.conf")),
+            pjsip_custom_path=Path(os.getenv("PBIX_PJSIP_CUSTOM_PATH", "/etc/asterisk/pjsip_users_custom.conf")),
             backup_dir=Path(os.getenv("ASTERISK_BACKUP_DIR", "/var/backups/asterisk-dashboard")),
             ami_host=os.getenv("AMI_HOST", "127.0.0.1"),
             ami_port=int(os.getenv("AMI_PORT", "5038")),
             ami_username=os.getenv("AMI_USERNAME", ""),
             ami_password=os.getenv("AMI_PASSWORD", ""),
-            admin_username=os.getenv("PBIX_ADMIN_USERNAME", "admin"),
+            admin_username=os.getenv("PBIX_ADMIN_USERNAME", ""),
             admin_password=os.getenv("PBIX_ADMIN_PASSWORD", ""),
+            demo_mode=_bool("PBIX_DEMO_MODE"),
             session_secret=os.getenv("PBIX_SESSION_SECRET", ""),
             secret_key=os.getenv("PBIX_SECRET_KEY", ""),
             hook_token=os.getenv("PBIX_HOOK_TOKEN", ""),

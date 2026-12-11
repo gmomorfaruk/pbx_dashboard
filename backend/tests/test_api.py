@@ -61,6 +61,7 @@ class ApiTests(unittest.TestCase):
             db.execute("DELETE FROM public_ip_history")
             db.execute("DELETE FROM cdr")
             db.execute("DELETE FROM cdr_csv_import_state")
+            db.execute("DELETE FROM ussd_requests")
             db.execute("DELETE FROM api_keys")
         main_module.database.initialize()
         with main_module.database.connect() as db:
@@ -82,6 +83,35 @@ class ApiTests(unittest.TestCase):
         extensions = self.client.get("/api/extensions")
         self.assertEqual(extensions.status_code, 200)
         self.assertEqual(extensions.json(), [])
+
+    def test_demo_mode_disables_all_live_mutations_and_is_reported(self) -> None:
+        self.client.post("/api/login", json={"username": "admin", "password": "test-password"})
+        with patch.object(
+            main_module,
+            "settings",
+            replace(
+                main_module.settings,
+                demo_mode=True,
+                config_write_enabled=True,
+                endpoint_create_enabled=True,
+                live_actions_enabled=True,
+                sms_send_enabled=True,
+                reload_enabled=True,
+            ),
+        ):
+            session = self.client.get("/api/session").json()
+            health = self.client.get("/api/health").json()
+            reload_response = self.client.post("/api/pbx/reload")
+            action_response = self.client.post(
+                "/api/dongle/action",
+                json={"action": "reset", "confirmed": True},
+            )
+        self.assertTrue(session["demo_mode"])
+        self.assertTrue(health["demo_mode"])
+        self.assertFalse(session["config_writes_enabled"])
+        self.assertFalse(session["live_actions_enabled"])
+        self.assertEqual(reload_response.status_code, 409)
+        self.assertEqual(action_response.status_code, 409)
 
     def test_live_recordings_list_and_stream_reject_path_traversal(self) -> None:
         self.client.post("/api/login", json={"username": "admin", "password": "test-password"})
@@ -142,11 +172,23 @@ class ApiTests(unittest.TestCase):
         self.assertTrue(discovered["discovered"])
         self.assertEqual(discovered["registration"], "Avail")
         self.assertEqual(discovered["rtt"], "23.45")
-        self.assertIn("98765433", {item["number"] for item in response.json()})
+        self.assertNotIn("98765433", {item["number"] for item in response.json()})
         self.assertEqual(discovered["managed"], 0)
         self.assertFalse(any(item["number"] == "provider" for item in response.json()))
         self.assertIsNone(main_module.database.row("SELECT number FROM extensions WHERE number=?", (endpoint_number,)))
         self.assertEqual([call.args[0] for call in ami_command.await_args_list], ["pjsip show endpoints", "pjsip show contacts"])
+
+    def test_live_sip_user_list_hides_managed_database_rows_missing_from_asterisk(self) -> None:
+        self.client.post("/api/login", json={"username": "admin", "password": "test-password"})
+        with main_module.database.connect() as db:
+            db.execute(
+                """INSERT INTO extensions(number, display_name, secret_enc, managed, created_at)
+                   VALUES('98765429', 'Stale endpoint', 'encrypted', 1, ?)""",
+                (main_module.utc_now(),),
+            )
+        response = self.client.get("/api/extensions")
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn("98765429", {row["number"] for row in response.json()})
 
     def test_endpoint_creation_requires_its_own_enabled_flag_and_local_pjsip_config(self) -> None:
         self.client.post("/api/login", json={"username": "admin", "password": "test-password"})
@@ -173,6 +215,37 @@ class ApiTests(unittest.TestCase):
         sync_endpoints.assert_awaited_once_with(endpoint_create=True)
         with main_module.database.connect() as db:
             db.execute("DELETE FROM extensions WHERE number=?", (endpoint_number,))
+
+    def test_extension_config_write_failure_is_returned_and_database_change_rolled_back(self) -> None:
+        self.client.post("/api/login", json={"username": "admin", "password": "test-password"})
+        number = "98765428"
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_dir = Path(temp_dir)
+            (config_dir / "pjsip.conf").write_text("[global]\ntype=global\n")
+            settings = replace(
+                main_module.settings,
+                config_write_enabled=False,
+                endpoint_create_enabled=True,
+                asterisk_dir=config_dir,
+                backup_dir=config_dir / "backups",
+            )
+            with patch.object(main_module, "settings", settings):
+                with patch.object(
+                    main_module.asterisk,
+                    "sync_endpoints",
+                    new_callable=AsyncMock,
+                    side_effect=[
+                        PermissionError("permission denied writing pjsip_users_custom.conf"),
+                        "rollback",
+                    ],
+                ):
+                    response = self.client.post(
+                        "/api/extensions",
+                        json={"number": number, "display_name": "Write failure"},
+                    )
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("permission denied", response.json()["detail"])
+        self.assertIsNone(main_module.database.row("SELECT number FROM extensions WHERE number=?", (number,)))
 
     def test_group_assignment_updates_astdb_and_requires_config_writes(self) -> None:
         self.client.post("/api/login", json={"username": "admin", "password": "test-password"})
@@ -393,7 +466,7 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(
             [call.args[0] for call in command.await_args_list],
-            ["dialplan reload", "module reload res_pjsip.so", "dongle reload now"],
+            ["dialplan reload", "module reload res_pjsip.so"],
         )
         self.assertTrue(response.json()["success"])
 
@@ -530,6 +603,74 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(older.status_code, 200)
         self.assertEqual(older.json()[0]["message"], original_message)
         self.assertEqual(older.json()[0]["direction"], "inbound")
+
+    def test_incoming_carrier_sms_accepts_short_and_alphanumeric_sender_ids(self) -> None:
+        self.client.post("/api/login", json={"username": "admin", "password": "test-password"})
+        response = self.client.post(
+            "/api/hooks/incoming-sms",
+            headers={"X-Hook-Token": "test-hook"},
+            json={"from": "CarrierInfo", "message": "Your data package is active"},
+        )
+        self.assertEqual(response.status_code, 200)
+        stored = main_module.database.row(
+            "SELECT phone_number, message FROM messages WHERE id=?",
+            (response.json()["id"],),
+        )
+        self.assertEqual(stored, {
+            "phone_number": "CarrierInfo",
+            "message": "Your data package is active",
+        })
+
+    def test_ussd_command_returns_correlated_network_response(self) -> None:
+        self.client.post("/api/login", json={"username": "admin", "password": "test-password"})
+        with patch.object(main_module, "settings", replace(main_module.settings, live_actions_enabled=True)):
+            with patch.object(
+                main_module.ami,
+                "command",
+                new_callable=AsyncMock,
+                return_value="USSD request sent",
+            ):
+                submitted = self.client.post(
+                    "/api/dongle/action",
+                    json={"action": "ussd", "value": "*123#", "confirmed": True},
+                )
+                request_id = submitted.json()["request_id"]
+                callback = self.client.post(
+                    "/api/hooks/incoming-ussd",
+                    headers={"X-Hook-Token": "test-hook"},
+                    json={
+                        "device": "dongle0",
+                        "type": "1",
+                        "ussd_base64": base64.b64encode("Balance: 50".encode()).decode(),
+                    },
+                )
+                result = self.client.get(f"/api/dongle/ussd/{request_id}")
+        self.assertEqual(submitted.status_code, 200)
+        self.assertEqual(submitted.json()["status"], "pending")
+        self.assertEqual(callback.status_code, 200)
+        self.assertTrue(callback.json()["matched"])
+        self.assertEqual(result.json()["status"], "responded")
+        self.assertEqual(result.json()["response"], "Balance: 50")
+        self.assertEqual(result.json()["network_type"], "1")
+
+    def test_ussd_network_timeout_is_reported_as_timeout(self) -> None:
+        self.client.post("/api/login", json={"username": "admin", "password": "test-password"})
+        with patch.object(main_module, "settings", replace(main_module.settings, live_actions_enabled=True)):
+            with patch.object(main_module.ami, "command", new_callable=AsyncMock, return_value="USSD request sent"):
+                submitted = self.client.post(
+                    "/api/dongle/action",
+                    json={"action": "ussd", "value": "*123#", "confirmed": True},
+                )
+                request_id = submitted.json()["request_id"]
+                callback = self.client.post(
+                    "/api/hooks/incoming-ussd",
+                    headers={"X-Hook-Token": "test-hook"},
+                    json={"device": "dongle0", "type": "5", "ussd_base64": ""},
+                )
+                result = self.client.get(f"/api/dongle/ussd/{request_id}")
+        self.assertEqual(callback.status_code, 200)
+        self.assertEqual(result.json()["status"], "timeout")
+        self.assertIn("network", result.json()["response"])
 
     def test_sim_call_rings_pjsip_then_dials_through_chan_dongle(self) -> None:
         self.client.post("/api/login", json={"username": "admin", "password": "test-password"})

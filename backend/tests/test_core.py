@@ -47,6 +47,29 @@ class SecurityTests(unittest.TestCase):
         self.assertNotEqual(encrypted, "a-long-random-secret")
         self.assertEqual(security.decrypt_secret(encrypted), "a-long-random-secret")
 
+    def test_fresh_database_has_no_extensions_and_reconciles_old_placeholder_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            database = Database(Path(temp_dir) / "fresh.db")
+            database.initialize()
+            self.assertEqual(database.rows("SELECT number FROM extensions"), [])
+            with database.connect() as db:
+                for number in ("101", "102", "103"):
+                    db.execute(
+                        """INSERT INTO extensions(number, display_name, managed, created_at)
+                           VALUES(?,?,0,?)""",
+                        (number, f"Imported extension {number} (unverified)", utc_now()),
+                    )
+                db.execute(
+                    """INSERT INTO extensions(number, display_name, managed, created_at)
+                       VALUES('201','Real operator extension',0,?)""",
+                    (utc_now(),),
+                )
+            database.initialize()
+            self.assertEqual(
+                database.rows("SELECT number FROM extensions ORDER BY number"),
+                [{"number": "201"}],
+            )
+
 
 class AsteriskConfigTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -61,6 +84,7 @@ class AsteriskConfigTests(unittest.TestCase):
             db_path=root / "dashboard.db",
             cdr_csv_path=root / "Master.csv",
             cdr_csv_timezone="utc",
+            recordings_dir=root / "recordings",
             asterisk_dir=self.asterisk_dir,
             pjsip_custom_path=self.asterisk_dir / "pjsip_custom.conf",
             backup_dir=self.backup_dir,
@@ -70,6 +94,7 @@ class AsteriskConfigTests(unittest.TestCase):
             ami_password="",
             admin_username="admin",
             admin_password="",
+            demo_mode=False,
             session_secret="session",
             secret_key=Fernet.generate_key().decode(),
             hook_token="hook",
@@ -130,6 +155,7 @@ class AsteriskConfigTests(unittest.TestCase):
         self.assertIn("force_rport=yes", generated)
         self.assertIn("rewrite_contact=yes", generated)
         self.assertIn("direct_media=no", generated)
+        self.assertIn('callerid="Test extension 101" <101>', generated)
         endpoint_block, auth_and_aor = generated.split("\n[101]\ntype=auth", 1)
         self.assertNotIn("max_contacts=", endpoint_block)
         self.assertNotIn("qualify_frequency=", endpoint_block)
@@ -174,6 +200,9 @@ class AsteriskConfigTests(unittest.TestCase):
         self.assertIn('DEVICE_STATE(PJSIP/${PBIX_EXT})', generated)
         self.assertIn("Busy(5)", generated)
         self.assertIn("[pbix-sms-hook]", generated)
+        self.assertIn("[pbix-ussd-hook]", generated)
+        self.assertIn("[pbix-incoming]", generated)
+        self.assertIn("MixMonitor(", generated)
         self.assertIn("[from-gsm]", base)
         self.assertNotIn("[pbix-from-gsm]", base)
 

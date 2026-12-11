@@ -1,14 +1,15 @@
 # PBIX Server Installation and First-Run Guide
 
-This guide is written for an administrator installing PBIX Server on an Asterisk PBX. It covers a read-only first start, then explains how to enable individual operations after checking the target system.
+This guide is written for an administrator installing PBIX Server on an Ubuntu Asterisk PBX. It covers a read-only first start, then explains how to enable individual operations after checking the target system.
 
-PBIX Server connects to the configured Asterisk AMI and local PBX files. Configuration writes, endpoint creation, live device/call actions, outbound SMS, and the reload button are separate server-side options and are off by default. Do not turn them all on as part of the initial installation.
+PBIX Server connects to the configured Asterisk AMI and local PBX files. `PBIX_DEMO_MODE` defaults to `0`, no demo extension fixtures are inserted, and configuration writes, endpoint creation, live device/call actions, outbound SMS, and the reload button are separate server-side options and are off by default.
 
 ## 1. Before you begin
 
 You need:
 
-- A supported Debian/Linux host with Python 3.10 or later, Node.js 18 or later, and an existing Asterisk installation.
+- Ubuntu 22.04 or later with Python 3.10 or later, Node.js 18 or later, and an Asterisk installation.
+- A `chan_dongle` build compatible with the exact installed Asterisk version. It is not included in Ubuntu's standard Asterisk package.
 - An `asterisk` service account and group.
 - An administrator account for SSH and permission to install packages and systemd services.
 - A restricted Asterisk Manager Interface (AMI) account. Keep AMI bound to localhost or a trusted private network; never expose port `5038` to the public internet.
@@ -20,63 +21,48 @@ The commands below assume installation under `/opt/pbix-server`, Asterisk config
 
 ## 2. Install the application
 
-Install the system packages and verify the runtime versions:
+The idempotent setup script installs system packages, Asterisk, app dependencies, configures the app service, and initializes managed PBX includes. Install a version-compatible `chan_dongle` module and configure its stable device mappings before relying on GSM operations. The script requires the checkout at `/opt/pbix-server`:
 
 ```sh
 sudo apt update
-sudo apt install -y git python3 python3-venv python3-pip nodejs npm curl openssl
-python3 --version
-node --version
-npm --version
-```
-
-Use Node.js 18 or later. If the distribution package is older, install a supported Node.js release from a trusted source before continuing.
-
-Clone the repository and build the backend environment and frontend:
-
-```sh
+sudo apt install -y git
 sudo git clone https://github.com/gmomorfaruk/pbx_dashboard.git /opt/pbix-server
-sudo python3 -m venv /opt/pbix-server/.venv
-sudo /opt/pbix-server/.venv/bin/pip install -r /opt/pbix-server/backend/requirements.txt
-sudo npm --prefix /opt/pbix-server/frontend ci
-sudo npm --prefix /opt/pbix-server/frontend run build
+sudo /opt/pbix-server/scripts/setup_ubuntu.sh
 ```
 
-For an existing checkout, do not clone over it. Follow the [update instructions](#updating-the-installation).
+On Ubuntu releases whose Node.js package is older than 18, install Node.js 18+ from a trusted source before running the setup script. For an existing checkout, do not clone over it. Follow the [update instructions](#updating-the-installation).
 
 ## 3. Create data storage and the private environment file
 
-The dashboard database, Asterisk backups, and service environment file must not be stored in the Git checkout:
+The setup script creates the database, CDR, recording, backup, AGI, and service environment paths outside the Git checkout. It writes `/etc/pbix-dashboard.env` with mode `0640`, generates unique administrator/session/encryption/hook credentials when missing, and prints the initial admin login once. Save it securely. Review the file and set AMI credentials:
 
 ```sh
-sudo install -d -o asterisk -g asterisk -m 0750 /var/lib/pbix-dashboard
-sudo install -d -o asterisk -g asterisk -m 0750 /var/backups/asterisk-dashboard
-sudo cp /opt/pbix-server/.env.example /etc/pbix-dashboard.env
-sudo chown root:asterisk /etc/pbix-dashboard.env
-sudo chmod 0640 /etc/pbix-dashboard.env
 sudoedit /etc/pbix-dashboard.env
+sudo systemctl restart pbix-dashboard.service
 ```
 
 Set these values in `/etc/pbix-dashboard.env`:
 
 | Setting | Initial value / guidance |
 | --- | --- |
-| `PBIX_ADMIN_USERNAME` | Change `admin` if desired. |
-| `PBIX_ADMIN_PASSWORD` | Replace the placeholder with a unique, strong password. Do not put it in a command, source file, or public issue. |
-| `PBIX_SESSION_SECRET` | Generate a fresh value with `openssl rand -hex 32`. |
-| `PBIX_SECRET_KEY` | Generate after installing requirements with `/opt/pbix-server/.venv/bin/python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'`. Keep it safe: changing it later can make stored SIP credentials unreadable. |
+| `PBIX_ADMIN_USERNAME` | Generated as a unique `pbix-...` username only when unset; change if desired. |
+| `PBIX_ADMIN_PASSWORD` | Generated once when unset. Save it securely; never put it in source control or a public issue. |
+| `PBIX_SESSION_SECRET` | Generated by setup. |
+| `PBIX_SECRET_KEY` | Generated by setup. Keep it safe: changing it later can make stored SIP credentials unreadable. |
 | `PBIX_DB_PATH` | Use `/var/lib/pbix-dashboard/pbix_dashboard.db`. |
+| `PBIX_DEMO_MODE` | `0` for real deployments. Demo mode disables PBX mutations/actions and does not load sample PBX fixtures. |
 | `AMI_HOST`, `AMI_PORT` | Usually `127.0.0.1` and `5038` when the service runs on the PBX. |
 | `AMI_USERNAME`, `AMI_PASSWORD` | Credentials for the restricted AMI account. |
 | `ASTERISK_CONFIG_DIR` | The actual Asterisk config directory; defaults to `/etc/asterisk`. |
 | `ASTERISK_BACKUP_DIR` | Use `/var/backups/asterisk-dashboard`. |
-| `PBIX_PJSIP_CUSTOM_PATH` | Path to the existing custom PJSIP file to discover numeric endpoint definitions; default `/etc/asterisk/pjsip_custom.conf`. |
+| `PBIX_PJSIP_CUSTOM_PATH` | Path used to discover live numeric endpoint names; default `/etc/asterisk/pjsip_users_custom.conf`. |
+| `PBIX_RECORDINGS_DIR` | Asterisk recording storage directory; default `/var/spool/asterisk/monitor`. |
 | `PBIX_CDR_CSV_PATH` | The actual Asterisk CDR CSV file; default `/var/log/asterisk/cdr-csv/Master.csv`. |
-| `PBIX_CDR_CSV_TIMEZONE` | Set to `utc` if the Asterisk CSV uses UTC (`usegmtime=yes`); otherwise use `local`. |
+| `PBIX_CDR_CSV_TIMEZONE` | Setup configures `usegmtime=yes` and sets this to `utc`. |
 | `PBIX_PUBLIC_IP`, `PBIX_PRIVATE_IP`, `PBIX_VPN_IP` | Optional initial public, LAN, and VPN/Tailscale addresses. Leave blank if unknown; these can be configured later in Network settings. |
 | `PBIX_LOCAL_SUBNETS` | Optional comma-separated local CIDR networks, for example `10.20.0.0/16,192.168.10.0/24`. Use the real PBX networks. |
 | `PBIX_SESSION_COOKIE_SECURE` | Leave `0` for localhost/SSH-tunnel access. Set `1` when HTTPS is correctly terminated by a trusted reverse proxy. |
-| `PBIX_HOOK_TOKEN` | Optional. Generate a unique token with `openssl rand -hex 32` only if configuring the inbound SMS hook. |
+| `PBIX_HOOK_TOKEN` | Generated by setup and used by local inbound SMS/USSD AGI callbacks. |
 
 Keep all operation switches at `0` for the first start:
 
@@ -97,17 +83,16 @@ Before starting, check that the service account can read the Asterisk files it n
 ```sh
 sudo -u asterisk test -r /etc/asterisk/pjsip.conf
 # Run this check when the configured custom PJSIP file exists:
-sudo -u asterisk test -r /etc/asterisk/pjsip_custom.conf
+sudo -u asterisk test -r /etc/asterisk/pjsip_users_custom.conf
+sudo -u asterisk test -w /var/spool/asterisk/monitor
+sudo -u asterisk test -w /var/log/asterisk/cdr-csv
 ```
 
-If CDR analytics are configured, also verify that the service account can read the configured CDR CSV. Do not broaden permissions recursively; use the PBX's existing group/ACL policy.
+The CDR CSV file may not exist until Asterisk records its first call; after that, verify that the service account can read the configured file. Do not broaden permissions recursively; use the PBX's existing group/ACL policy.
 
-Install and start the supplied systemd unit:
+The setup script installs and starts the supplied systemd unit. Verify it and the API:
 
 ```sh
-sudo install -m 0644 /opt/pbix-server/scripts/pbix-dashboard.service /etc/systemd/system/pbix-dashboard.service
-sudo systemctl daemon-reload
-sudo systemctl enable --now pbix-dashboard.service
 sudo systemctl --no-pager --full status pbix-dashboard.service
 curl --fail http://127.0.0.1:8000/api/health
 ```
@@ -133,16 +118,16 @@ While the tunnel is open, browse to `http://127.0.0.1:8000` and sign in with the
 Check the dashboard before enabling changes:
 
 1. **Overview:** confirm that live Asterisk channel and dongle status loads. An AMI error is a configuration/permission problem, not an empty result.
-2. **SIP Users:** refresh the list and compare it with the numeric endpoint sections in `PBIX_PJSIP_CUSTOM_PATH` and Asterisk's live PJSIP endpoint output. Imported endpoints are protected until managed.
-3. **Calls and CDR:** confirm the CSV path, timezone, and file permissions if call history is required.
+2. **SIP Users:** refresh the list and compare it with Asterisk's live PJSIP endpoint output. Non-live stale database entries are hidden; imported endpoints are protected until managed.
+3. **Calls and CDR:** confirm `cdr show status`, CSV path/timezone, and recording directory permissions.
 4. **Network:** enter/verify public, private, VPN addresses and local subnets. Saving values does not apply Asterisk configuration; applying them requires config writes.
-5. **Routing:** save a draft and review its priorities. The dashboard does not automatically connect the generated `[pbix-from-gsm]` context to an existing `[from-gsm]` dialplan.
+5. **Routing:** save a draft and review its priorities. The initialized `[pbix-incoming]` context dispatches voice, SMS, and USSD events. Review existing `context=` overrides and live call flow before applying route changes.
 
 If AMI status does not load, verify the host/port, credentials, AMI ACL, and required AMI privileges. Do not open AMI to the internet to solve a connectivity problem.
 
-## 6. Optional Asterisk include setup
+## 6. Asterisk include and chan_dongle setup
 
-Do this only after reviewing the target's existing `pjsip.conf` and `extensions.conf`, taking a backup, and choosing a maintenance window. The initializer changes those two base files only by adding include lines; it also creates the dashboard-managed include files. It does not edit existing users, routes, or `dongle.conf`.
+Review the existing `pjsip.conf`, `extensions.conf`, `dongle.conf`, and `cdr.conf` first and choose an appropriate maintenance window. Include changes do not replace SIP users. The Ubuntu setup merges safe chan_dongle defaults (`resetdongle=no`, `smsaspdu=yes`, `disablesms=no`, and `context=pbix-incoming`) and CSV CDR settings. It snapshots existing config files and preserves device port mappings. Review per-device context overrides before setup because they are changed to the PBIX event-dispatch context.
 
 From the repository on the PBX:
 
@@ -150,6 +135,8 @@ From the repository on the PBX:
 cd /opt/pbix-server
 sudo ./scripts/backup_restore.sh backup
 sudo ./scripts/init_includes.sh
+sudo python3 scripts/configure_chan_dongle.py /etc/asterisk/dongle.conf
+sudo python3 scripts/configure_cdr_csv.py /etc/asterisk/cdr.conf
 sudo ./scripts/backup_restore.sh list
 ```
 
@@ -159,7 +146,7 @@ The initializer checks that both base files exist and snapshots them before addi
 - `pjsip_users_custom.conf`
 - `extensions_custom.conf`
 
-It does not reload Asterisk. Inspect the backups, include lines, and generated files before applying a dashboard change.
+It does not reload chan_dongle. Setup reloads the dialplan and CDR configuration without resetting the dongle; use `--reload-chan-dongle` only when explicitly approved.
 
 ### Important file-permission warning
 
@@ -181,7 +168,7 @@ sudo systemctl --no-pager --full status pbix-dashboard.service
 | `PBIX_ENDPOINT_CREATE_ENABLED=1` | Creation of dashboard-managed PJSIP endpoints. | Independently requires readable `pjsip.conf`, writable Asterisk config directory and backup path. It does not enable other config writes. |
 | `PBIX_LIVE_ACTIONS_ENABLED=1` | Live call/device operations, including outbound SIM calls from the GSM dongle page. | Confirm AMI Originate privileges, registered PJSIP endpoints, the `chan_dongle` channel, outbound call policy, and potential carrier charges. A call rings the selected PJSIP phone first; answering it connects the call through `dongle0`. The browser does not carry call audio. |
 | `PBIX_SMS_SEND_ENABLED=1` | Outbound individual and queued SMS through `chan_dongle`. | Verify the dongle, destination policy, rate/carrier limits, and that test recipients have consented. |
-| `PBIX_RELOAD_ENABLED=1` | Authenticated **Reload PBX** button. | A reload may affect active calls or registrations. The endpoint runs only `dialplan reload`, `module reload res_pjsip.so`, and `dongle reload now`; it does not reset or stop a dongle. |
+| `PBIX_RELOAD_ENABLED=1` | Authenticated **Reload PBX** button. | The endpoint runs only `dialplan reload` and `module reload res_pjsip.so`; it never reloads or resets chan_dongle. |
 
 These settings are independent. Enabling one does not enable the others. Keep unused capabilities at `0`.
 
@@ -196,7 +183,7 @@ These settings are independent. Enabling one does not enable the others. Keep un
 
 ### Inbound call routing
 
-The app generates the isolated `[pbix-from-gsm]` context but does not change the existing `[from-gsm]` route. Before applying, review the target dialplan and explicitly connect the correct inbound path to the generated context, for example with an administrator-reviewed `Goto(pbix-from-gsm,s,1)`. Do not paste this into a live context without checking its current call flow and fallback behavior.
+Setup initializes `[pbix-incoming]` as the dongle context and dispatches voice calls to `[pbix-from-gsm]`, SMS to `[pbix-sms-hook]`, and USSD callbacks to `[pbix-ussd-hook]`. Applying routing compiles PBIX's isolated dialplan context and starts `MixMonitor` using `PBIX_RECORDINGS_DIR`. Check per-device context overrides and review the generated dialplan before enabling config writes.
 
 ### Network and NAT
 
@@ -204,24 +191,17 @@ Configure addresses and local CIDRs in Network settings or the environment file.
 
 ### Call history
 
-CDR analytics require Asterisk's CSV CDR backend to be configured and the service account to be able to read the configured file. Check the existing `/etc/asterisk/cdr.conf`; merge settings rather than replacing it. The importer is incremental, but cannot recreate calls that were not recorded by Asterisk.
+The setup helper merges `enable=yes`, `[csv] loguniqueid=yes`, and `usegmtime=yes` into `cdr.conf` and enables `cdr_csv.so` when needed. The service imports the configured `Master.csv` incrementally; it cannot recreate calls that were not recorded by Asterisk.
 
 ### Calls and recordings
 
-The call monitor reads live channels from AMI. Hangup and `MixMonitor` actions require `PBIX_LIVE_ACTIONS_ENABLED=1`; use them only after confirming the AMI account's permissions and recording policy. The recordings page reads supported audio files from `/var/spool/asterisk/monitor` by default. Keep that directory access restricted because recordings and caller information are sensitive.
+The call monitor reads live channels from AMI. Hangup and on-demand `MixMonitor` actions require `PBIX_LIVE_ACTIONS_ENABLED=1`; inbound routes record automatically when the PBIX routing context is applied. The recordings page reads supported files from `PBIX_RECORDINGS_DIR` and refreshes after an on-demand recording request. Keep recording access restricted.
 
-### Inbound SMS hook (optional)
+### Incoming SMS and USSD
 
-The inbound hook is not installed into an existing dialplan automatically. If you choose to use it, install the AGI helper with:
+The setup script installs the SMS and USSD AGI helpers and configures the dongle context. The SMS helper accepts user messages and carrier/operator alerts, including short and alphanumeric sender IDs. The USSD helper posts `USSD_BASE64` and network status to the API, which correlates the response with the pending dashboard request and reports timeout/error state. Both hooks use `PBIX_HOOK_TOKEN` from `/etc/pbix-dashboard.env` and only post to localhost by default.
 
-```sh
-sudo install -d -o root -g asterisk -m 0750 /usr/local/lib/pbix-dashboard
-sudo install -o root -g asterisk -m 0750 /opt/pbix-server/scripts/incoming_sms_agi.py /usr/local/lib/pbix-dashboard/incoming_sms_agi.py
-```
-
-Set a unique `PBIX_HOOK_TOKEN` in `/etc/pbix-dashboard.env`; the helper reads that file by default. The hook URL defaults to the local PBIX API. If it must be changed, configure `PBIX_SMS_HOOK_URL` in the Asterisk/AGI process environment. Then add a reviewed dialplan hook. Do not expose the hook or dashboard publicly without HTTPS and appropriate network controls.
-
-The SMS inbox retains inbound and outbound message text and paginates older conversations. To receive messages from the SIM, install the AGI helper and explicitly connect the reviewed `[pbix-sms-hook]` context to the SMS path used by the target `chan_dongle` configuration. The dashboard does not modify `dongle.conf` or existing dialplan routing automatically. The modem/operator determine which SMS encodings and message metadata are delivered.
+The SMS inbox retains inbound and outbound text and paginates conversation history. The modem/operator determine message encoding and metadata. If the callback is missing, inspect the Asterisk dialplan, AGI logs, hook token, and network output for the incoming SMS/USSD event.
 
 ## 9. Backups, updates, and troubleshooting
 

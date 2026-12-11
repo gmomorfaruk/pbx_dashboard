@@ -96,7 +96,7 @@ function parsePhoneList(value: string): string[] {
 }
 
 function Login({ onLogin }: { onLogin: () => void }) {
-  const [username, setUsername] = useState('admin');
+  const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -124,7 +124,7 @@ function Login({ onLogin }: { onLogin: () => void }) {
 }
 
 function OverviewPage({ go, reloadEnabled }: { go: (page: PageId) => void; reloadEnabled: boolean }) {
-  const [overview, setOverview] = useState<{ active_channels: number; channels: string[]; dongle: string; extensions: number; messages: number } | null>(null);
+  const [overview, setOverview] = useState<{ active_channels: number; channels: string[]; dongle: string; dongle_available: boolean; extensions: number; messages: number } | null>(null);
   const [error, setError] = useState('');
   const [reloadMessage, setReloadMessage] = useState('');
   const [reloadError, setReloadError] = useState('');
@@ -147,7 +147,7 @@ function OverviewPage({ go, reloadEnabled }: { go: (page: PageId) => void; reloa
     return () => socket.close();
   }, []);
   async function reloadPbx() {
-    if (!window.confirm('Reload the Asterisk dialplan, PJSIP module, and GSM dongle? Active calls or registrations may be affected.')) return;
+    if (!window.confirm('Reload the Asterisk dialplan and PJSIP module?')) return;
     setReloadMessage(''); setReloadError('');
     try {
       await api('/api/pbx/reload', json('POST'));
@@ -162,9 +162,9 @@ function OverviewPage({ go, reloadEnabled }: { go: (page: PageId) => void; reloa
     {reloadError && <Alert text={reloadError} />}{reloadMessage && <Success text={reloadMessage} />}
     <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
       <StatCard label="Active channels" value={overview?.active_channels ?? '—'} icon={Activity} tone="blue" caption="Live Asterisk channels" />
-      <StatCard label="SIP extensions" value={overview?.extensions ?? '—'} icon={Users} tone="violet" caption="Includes protected imports" />
+      <StatCard label="SIP extensions" value={overview?.extensions ?? '—'} icon={Users} tone="violet" caption="Live PJSIP endpoints" />
       <StatCard label="Open conversations" value={overview?.messages ?? '—'} icon={MessageSquareText} tone="green" caption="Inbound SMS threads" />
-      <StatCard label="GSM module" value={overview ? 'Connected' : '—'} icon={Smartphone} tone="amber" caption="dongle0 status from AMI" />
+      <StatCard label="GSM module" value={overview ? overview.dongle_available ? 'Connected' : 'Unavailable' : '—'} icon={Smartphone} tone="amber" caption="dongle0 status from AMI" />
     </div>
     <div className="mt-5 grid gap-5 xl:grid-cols-[1.4fr_1fr]">
       <Card><CardHeading title="Live channels" detail="Refreshed every five seconds" action={<span className="pill bg-blue-50 text-blue-700"><span className="mr-1.5 h-1.5 w-1.5 rounded-full bg-blue-500" />Live</span>} />
@@ -1038,7 +1038,7 @@ function DonglePage({ liveActionsEnabled }: { liveActionsEnabled: boolean }) {
   const [selectedExtension, setSelectedExtension] = useState('');
   const [dialNumber, setDialNumber] = useState('');
   const [calling, setCalling] = useState(false);
-  const [ussd, setUssd] = useState('*124#');
+  const [ussd, setUssd] = useState('');
   const [rxgain, setRxgain] = useState('0');
   const [txgain, setTxgain] = useState('0');
   const [output, setOutput] = useState('');
@@ -1062,7 +1062,22 @@ function DonglePage({ liveActionsEnabled }: { liveActionsEnabled: boolean }) {
   async function action(action: string, value = '', confirmed = false) {
     if (action === 'ussd' && !window.confirm(`Run USSD code ${value}? The operator may charge for a package or service you select.`)) return;
     setError(''); setOutput('');
-    try { const result = await api<{ result: string }>('/api/dongle/action', json('POST', { action, value, confirmed })); setOutput(result.result || 'Command completed.'); await refresh(); }
+    try {
+      const result = await api<{ result: string; request_id?: string }>('/api/dongle/action', json('POST', { action, value, confirmed }));
+      setOutput(result.result || 'Command completed.');
+      if (result.request_id) {
+        for (let attempt = 0; attempt < 32; attempt += 1) {
+          await new Promise(resolve => window.setTimeout(resolve, 1000));
+          const response = await api<{ status: string; response: string | null; network_type: string | null }>(`/api/dongle/ussd/${encodeURIComponent(result.request_id)}`);
+          if (response.status !== 'pending') {
+            const type = response.network_type ? ` (network status ${response.network_type})` : '';
+            setOutput(response.response ? `${response.response}${type}` : `USSD request ${response.status}${type}`);
+            break;
+          }
+        }
+      }
+      await refresh();
+    }
     catch (e) { setError(e instanceof Error ? e.message : 'Dongle command failed'); }
   }
   function pressDialKey(key: string) {
@@ -1119,7 +1134,7 @@ function DonglePage({ liveActionsEnabled }: { liveActionsEnabled: boolean }) {
           </div>
         </Card>
         <Card><CardHeading title="USSD request" detail="Run an operator service code and inspect the modem reply." />
-          <div className="flex gap-2 p-5"><input className="field min-w-0 flex-1 font-mono" value={ussd} onChange={e => setUssd(e.target.value)} /><button className="btn btn-primary shrink-0 disabled:cursor-not-allowed disabled:opacity-50" disabled={!liveActionsEnabled} title={liveActionsEnabled ? 'Run USSD request' : 'Disabled in read-only mode'} onClick={() => void action('ussd', ussd)}>Run USSD</button></div>
+          <div className="flex gap-2 p-5"><input className="field min-w-0 flex-1 font-mono" value={ussd} onChange={e => setUssd(e.target.value)} placeholder="Enter your operator's USSD code" /><button className="btn btn-primary shrink-0 disabled:cursor-not-allowed disabled:opacity-50" disabled={!liveActionsEnabled || !ussd} title={liveActionsEnabled ? 'Run USSD request' : 'Disabled in read-only mode'} onClick={() => void action('ussd', ussd)}>Run USSD</button></div>
           <div className="px-5 pb-5 text-[11px] leading-5 text-slate-400">Examples: *124# balance · *511# own number. Package codes and multi-step menus depend on the SIM operator; confirm the code with your operator before running it.</div>
         </Card>
         <Card><CardHeading title="Audio gain" detail="Changes runtime values only; dongle.conf is never written." />
@@ -1234,7 +1249,10 @@ function CallsPage({ go, liveActionsEnabled }: { go: (page: PageId) => void; liv
     try {
       await api(path, json('POST', { channel }));
       setNotice('Action completed.');
-      await refresh();
+      await Promise.all([
+        refresh(),
+        ...(path === '/api/calls/record' ? [refreshRecordings()] : []),
+      ]);
     }
     catch (e) { setError(e instanceof Error ? e.message : 'Call action failed'); }
   }
@@ -1251,7 +1269,7 @@ function CallsPage({ go, liveActionsEnabled }: { go: (page: PageId) => void; liv
     <Card><CardHeading title="Call detail records" detail="Records appear when populated by the configured CDR integration." action={<div className="flex items-center gap-2"><Search size={14} className="text-slate-400" /><input className="field w-48 py-2" value={query} onChange={e => setQuery(e.target.value)} placeholder="Search caller or extension" /></div>} />
       <div className="table-wrap"><table><thead><tr><th>Started</th><th>Direction</th><th>Caller</th><th>Destination</th><th>Duration</th><th>Status</th></tr></thead><tbody>
         {cdr.map(row => <tr key={row.id}><td>{new Date(row.started_at).toLocaleString()}</td><td>{row.direction}</td><td>{row.caller}</td><td>{row.destination}</td><td>{row.duration_seconds}s</td><td>{row.disposition}</td></tr>)}
-      </tbody></table>{!cdr.length && <Empty>No CDR entries found. Connect a CDR backend to populate this view.</Empty>}</div>
+      </tbody></table>{!cdr.length && <Empty>No CDR entries found in the configured Asterisk source.</Empty>}</div>
     </Card>
     <Card className="mt-5">
       <CardHeading title="Call recordings" detail="Audio files stored in the configured Asterisk monitor directory." action={<div className="flex flex-wrap items-center gap-2"><div className="flex items-center gap-2"><Search size={14} className="text-slate-400" /><input className="field w-48 py-2" value={recordingQuery} onChange={e => setRecordingQuery(e.target.value)} placeholder="Caller, callee, or filename" /></div><button className="btn" onClick={() => void refreshRecordings()}><RefreshCw size={14} /> Refresh</button></div>} />
@@ -1308,9 +1326,10 @@ export default function App() {
   const [configWritesEnabled, setConfigWritesEnabled] = useState(false);
   const [endpointCreateEnabled, setEndpointCreateEnabled] = useState(false);
   const [reloadEnabled, setReloadEnabled] = useState(false);
+  const [demoMode, setDemoMode] = useState(false);
   const [page, setPage] = useState<PageId>('overview');
   const [mobileMenu, setMobileMenu] = useState(false);
-  useEffect(() => { void api<{ authenticated: boolean; live_actions_enabled: boolean; sms_send_enabled: boolean; config_writes_enabled: boolean; endpoint_creation_enabled: boolean; reload_enabled: boolean }>('/api/session').then(s => { setAuthenticated(s.authenticated); setLiveActionsEnabled(s.live_actions_enabled); setSmsSendEnabled(s.sms_send_enabled); setConfigWritesEnabled(s.config_writes_enabled); setEndpointCreateEnabled(s.endpoint_creation_enabled); setReloadEnabled(s.reload_enabled); }).catch(() => setAuthenticated(false)); }, []);
+  useEffect(() => { void api<{ authenticated: boolean; live_actions_enabled: boolean; sms_send_enabled: boolean; config_writes_enabled: boolean; endpoint_creation_enabled: boolean; reload_enabled: boolean; demo_mode: boolean }>('/api/session').then(s => { setAuthenticated(s.authenticated); setLiveActionsEnabled(s.live_actions_enabled); setSmsSendEnabled(s.sms_send_enabled); setConfigWritesEnabled(s.config_writes_enabled); setEndpointCreateEnabled(s.endpoint_creation_enabled); setReloadEnabled(s.reload_enabled); setDemoMode(s.demo_mode); }).catch(() => setAuthenticated(false)); }, []);
   async function logout() { await api('/api/logout', json('POST')); setAuthenticated(false); }
   if (authenticated === null) return <div className="grid min-h-screen place-items-center text-sm text-muted">Loading PBIX Server…</div>;
   if (!authenticated) return <Login onLogin={() => setAuthenticated(true)} />;
@@ -1332,7 +1351,7 @@ export default function App() {
       <div className="mb-8 flex items-center gap-3 px-2"><div className="grid h-9 w-9 place-items-center rounded-xl bg-primary"><Radio size={19} /></div><div><div className="text-sm font-bold">PBIX Server</div><div className="text-[10px] text-slate-400">ASTERISK CONTROL PLANE</div></div><button className="ml-auto text-slate-400 lg:hidden" onClick={() => setMobileMenu(false)}><X size={18} /></button></div>
       {['Workspace', 'Configuration', 'Devices', 'System'].map(section => <div key={section} className="mb-5"><div className="mb-2 px-3 text-[9px] font-bold uppercase tracking-[.17em] text-slate-500">{section}</div>
         <nav className="space-y-1">{navigation.filter(item => item.section === section).map(item => { const Icon = item.icon; return <button key={item.id} className={`nav-item ${page === item.id ? 'active' : ''}`} onClick={() => { setPage(item.id); setMobileMenu(false); }}><Icon size={16} />{item.label}</button>; })}</nav></div>)}
-      <div className="mt-auto rounded-xl border border-white/10 bg-white/5 p-3"><div className="flex items-center gap-2 text-xs font-semibold"><span className="h-2 w-2 rounded-full bg-emerald-400" />Production controls</div><p className="mt-1.5 text-[10px] leading-4 text-slate-400">PBX operations are controlled by server settings.</p></div>
+      <div className="mt-auto rounded-xl border border-white/10 bg-white/5 p-3"><div className="flex items-center gap-2 text-xs font-semibold"><span className={`h-2 w-2 rounded-full ${demoMode ? 'bg-amber-400' : 'bg-emerald-400'}`} />{demoMode ? 'Demo safety mode' : 'Production controls'}</div><p className="mt-1.5 text-[10px] leading-4 text-slate-400">{demoMode ? 'PBX changes and live actions are disabled; no sample PBX records are loaded.' : 'PBX operations are controlled by server settings.'}</p></div>
       <footer className="mt-4 px-2 text-center text-[10px] text-slate-500">Developed by <span className="font-semibold text-slate-300">Md Omor Faruk</span></footer>
     </aside>
     {mobileMenu && <button aria-label="Close navigation" className="fixed inset-0 z-20 bg-slate-900/40 lg:hidden" onClick={() => setMobileMenu(false)} />}

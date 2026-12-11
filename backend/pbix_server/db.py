@@ -123,6 +123,16 @@ class Database:
                     offset INTEGER NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS ussd_requests (
+                    id TEXT PRIMARY KEY,
+                    device TEXT NOT NULL,
+                    code TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK(status IN ('pending','responded','timeout','failed')),
+                    response TEXT,
+                    network_type TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
             cdr_columns = {row["name"] for row in db.execute("PRAGMA table_info(cdr)").fetchall()}
@@ -131,11 +141,8 @@ class Database:
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS cdr_source_key_idx ON cdr(source_key)")
             db.execute(
                 """DELETE FROM extensions
-                   WHERE (number, display_name) IN (
-                       ('101', 'Imported extension 101 (unverified)'),
-                       ('104', 'Imported extension 104 (unverified)'),
-                       ('106', 'Imported extension 106 (unverified)')
-                   ) AND managed=0 AND secret_enc IS NULL"""
+                   WHERE display_name LIKE 'Imported extension % (unverified)'
+                     AND managed=0 AND secret_enc IS NULL"""
             )
             db.execute(
                 "INSERT OR IGNORE INTO settings(key, value) VALUES('network', ?)",
